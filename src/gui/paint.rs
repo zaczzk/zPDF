@@ -42,9 +42,10 @@ pub fn paint(app: &mut App, hdc: HDC) {
         app.paint_toolbar(&mut cv);
         super::search::paint(app, &mut cv);
         paint_banner(app, &mut cv);
-        paint_password(app, &mut cv);
         paint_status(app, &mut cv);
         paint_toast(app, &mut cv);
+        paint_help(app, &mut cv);
+        paint_prompt(app, &mut cv);
         paint_tooltip(app, &mut cv);
     }
     app.gfx = gfx;
@@ -386,7 +387,7 @@ fn paint_thumbs(app: &mut App, cv: &mut Canvas) {
                 // screen (or the one holding form focus).
                 let Some(doc) = app.doc.as_ref() else { break };
                 let (w, h) = (r.width(), r.height());
-                if let Some(Some(b)) = render::with_temp_page(&doc.pdf, doc.form.as_ref(), i, |p| render::render(p, doc.form.as_ref(), 0, 0, w, h, w, h)) {
+                if let Some(Some(b)) = doc.pages.with_page(&doc.pdf, doc.form.as_ref(), i, |p| render::render(p, doc.form.as_ref(), 0, 0, w, h, w, h)) {
                     app.cache.put_thumb(i, tw_req, b);
                 }
             } else {
@@ -402,6 +403,23 @@ fn paint_thumbs(app: &mut App, cv: &mut Canvas) {
     }
     if pending {
         app.timer(TIMER_RENDER, 30);
+    }
+    // A page being dragged to a new place: a line shows where it will land.
+    if let Drag::Thumb { page, y, moved: true, .. } = app.drag {
+        let slot = app.thumb_drop_slot(y);
+        if let Some(r) = app.thumb_rect(page) {
+            cv.blend(r, t.accent, 60);
+        }
+        let line_y = match app.thumb_rect(slot) {
+            Some(r) => r.top - cv.s(5),
+            None => app.thumb_rect(slot.saturating_sub(1)).map_or(top, |r| r.bottom + cv.s(24)),
+        };
+        cv.round(RECT::xywh(cv.s(16), line_y - cv.s(1), sw - cv.s(32), cv.s(3)), cv.s(1), t.accent, None);
+        let label = format!("Page {} → {}", page + 1, slot - (slot > page) as usize + 1);
+        let w = cv.measure(&label, Font::Small) + cv.s(16);
+        let tag = RECT::xywh((sw - w) / 2, (y + cv.s(14)).min(bottom - cv.s(24)), w, cv.s(22));
+        cv.round(tag, cv.s(4), t.card, Some(t.accent));
+        cv.text(tag, &label, Font::Small, t.text, DT_CENTER);
     }
 }
 
@@ -436,6 +454,8 @@ fn paint_status(app: &mut App, cv: &mut Canvas) {
         "Drag the image or its handles · Enter places it · Esc cancels"
     } else if !app.selection.is_empty() {
         "Ctrl+C copies · right-click to highlight"
+    } else if app.doc.as_ref().is_some_and(|d| d.form_focus.is_some()) {
+        "Type to fill in the field · Tab goes to the next one · Esc when done"
     } else {
         app.tool.hint(app.redact_clear)
     };
@@ -446,11 +466,12 @@ fn paint_status(app: &mut App, cv: &mut Canvas) {
 fn paint_toast(app: &mut App, cv: &mut Canvas) {
     let Some((msg, kind)) = app.toast.clone() else { return };
     let t = cv.t;
-    let w = cv.measure(&msg, Font::Body) + cv.s(48);
+    let w = (cv.measure(&msg, Font::Body) + cv.s(48)).min(app.width - cv.s(16));
     let h = cv.s(36);
     // Sit above the default-app banner when it is showing.
     let lift = if app.banner.is_some() && app.doc.is_some() { cv.s(56) } else { 0 };
-    let r = RECT::xywh((app.width + app.sidebar_width() - w) / 2, app.height - app.status_h - h - cv.s(18) - lift, w, h);
+    let x = ((app.width + app.sidebar_width() - w) / 2).min(app.width - w - cv.s(8));
+    let r = RECT::xywh(x, app.height - app.status_h - h - cv.s(18) - lift, w, h);
     let (bg, fg, glyph) = match kind {
         ToastKind::Success => (t.card, t.success, icon::CHECK),
         ToastKind::Error => (t.card, t.danger, icon::CROSS),
@@ -469,23 +490,23 @@ fn paint_tooltip(app: &mut App, cv: &mut Canvas) {
             Some(b) => (b.cmd.tip(), b.rect),
             None => return,
         },
-        Hot::PageBox => ("Go to page  (Ctrl+G)", app.page_box),
-        Hot::SearchPrev => ("Previous match  (Shift+Enter)", app.search.prev),
-        Hot::SearchNext => ("Next match  (Enter)", app.search.next),
-        Hot::SearchClose => ("Close  (Esc)", app.search.close),
+        Hot::PageBox => ("Go to page  (Ctrl+G)".to_string(), app.page_box),
+        Hot::SearchPrev => ("Previous match  (Shift+Enter)".to_string(), app.search.prev),
+        Hot::SearchNext => ("Next match  (Enter)".to_string(), app.search.next),
+        Hot::SearchClose => ("Close  (Esc)".to_string(), app.search.close),
         _ => return,
     };
     if text.is_empty() {
         return;
     }
     let t = cv.t;
-    let w = cv.measure(text, Font::Small) + cv.s(20);
+    let w = cv.measure(&text, Font::Small) + cv.s(20);
     let h = cv.s(26);
     let x = (anchor.center().0 - w / 2).clamp(cv.s(4), app.width - w - cv.s(4));
     let r = RECT::xywh(x, anchor.bottom + cv.s(6), w, h);
     cv.shadow(r, cv.s(3));
     cv.round(r, cv.s(4), t.card, Some(t.border));
-    cv.text(r, text, Font::Small, t.text, DT_CENTER);
+    cv.text(r, &text, Font::Small, t.text, DT_CENTER);
 }
 
 fn paint_banner(app: &mut App, cv: &mut Canvas) {
@@ -520,11 +541,23 @@ fn paint_banner(app: &mut App, cv: &mut Canvas) {
     }
 }
 
-fn paint_password(app: &mut App, cv: &mut Canvas) {
-    let Some(p) = &app.password else { return };
+/// Texts of the prompt card: icon, title, detail line, name of the OK button.
+fn prompt_texts(kind: &PromptKind, pages: usize) -> (char, &'static str, String, &'static str) {
+    let file_name = |p: Option<&std::path::PathBuf>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match kind {
+        PromptKind::OpenPassword(source) => (icon::LOCK, "This PDF is password protected", file_name(source.shown_path()), "Open"),
+        PromptKind::InsertPassword { path, .. } => (icon::LOCK, "This PDF is password protected", file_name(Some(path)), "Insert"),
+        PromptKind::ExtractPages => (icon::PAGES, "Save pages as a new PDF", format!("Pages 1 to {pages}. For example: 1-3, 5"), "Save…"),
+    }
+}
+
+fn paint_prompt(app: &mut App, cv: &mut Canvas) {
+    let pages = app.page_count();
+    let Some(p) = &app.prompt else { return };
     let t = cv.t;
     let s = cv.g.scaler();
-    let (name, wrong, edit) = (p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p.wrong, p.edit);
+    let (glyph, title, detail, ok_label) = prompt_texts(&p.kind, pages);
+    let (error, edit) = (p.error.clone(), p.edit);
     // Dim everything behind the card.
     cv.blend(RECT::new(0, app.toolbar_h, app.width, app.height), rgb(0, 0, 0), if t.dark { 110 } else { 70 });
     let w = s(400).min(app.width - s(32));
@@ -532,27 +565,77 @@ fn paint_password(app: &mut App, cv: &mut Canvas) {
     let card = RECT::xywh((app.width - w) / 2, app.toolbar_h + ((app.height - app.toolbar_h - h) / 2).max(s(12)), w, h);
     cv.shadow(card, s(8));
     cv.round(card, s(10), t.card, Some(t.border));
-    cv.icon(RECT::xywh(card.left + s(20), card.top + s(18), s(24), s(28)), '\u{E72E}', Font::Icon, t.accent);
-    cv.text(RECT::new(card.left + s(50), card.top + s(18), card.right - s(20), card.top + s(46)), "This PDF is password protected", Font::BodyBold, t.text, DT_LEFT);
-    cv.text(RECT::new(card.left + s(50), card.top + s(44), card.right - s(20), card.top + s(66)), &name, Font::Small, t.text_dim, DT_LEFT);
+    cv.icon(RECT::xywh(card.left + s(20), card.top + s(18), s(24), s(28)), glyph, Font::Icon, t.accent);
+    cv.text(RECT::new(card.left + s(50), card.top + s(18), card.right - s(20), card.top + s(46)), title, Font::BodyBold, t.text, DT_LEFT);
+    cv.text(RECT::new(card.left + s(50), card.top + s(44), card.right - s(20), card.top + s(66)), &detail, Font::Small, t.text_dim, DT_LEFT);
     let field = RECT::new(card.left + s(20), card.top + s(80), card.right - s(20), card.top + s(112));
-    cv.round(field, s(5), t.card, Some(if wrong { t.danger } else { t.accent }));
+    cv.round(field, s(5), t.card, Some(if error.is_empty() { t.accent } else { t.danger }));
     unsafe { MoveWindow(edit, field.left + s(10), field.top + s(7), field.width() - s(20), field.height() - s(14), 1) };
-    if wrong {
-        cv.text(RECT::new(field.left, field.bottom + s(4), field.right, field.bottom + s(24)), "That password didn't work. Try again.", Font::Small, t.danger, DT_LEFT);
+    if !error.is_empty() {
+        cv.text(RECT::new(field.left, field.bottom + s(4), field.right, field.bottom + s(24)), &error, Font::Small, t.danger, DT_LEFT);
     }
     let bw = s(96);
     let ok = RECT::xywh(card.right - s(20) - bw, card.bottom - s(50), bw, s(32));
     let cancel = ok.offset(-bw - s(8), 0);
-    cv.round(ok, s(5), if app.hot == Some(Hot::PasswordOk) { t.selection } else { t.accent }, None);
-    cv.text(ok, "Open", Font::BodyBold, t.on_accent, DT_CENTER);
-    cv.round(cancel, s(5), if app.hot == Some(Hot::PasswordCancel) { t.hover } else { t.card }, Some(t.border));
+    cv.round(ok, s(5), if app.hot == Some(Hot::PromptOk) { t.selection } else { t.accent }, None);
+    cv.text(ok, ok_label, Font::BodyBold, t.on_accent, DT_CENTER);
+    cv.round(cancel, s(5), if app.hot == Some(Hot::PromptCancel) { t.hover } else { t.card }, Some(t.border));
     cv.text(cancel, "Cancel", Font::Body, t.text, DT_CENTER);
-    if let Some(p) = &mut app.password {
+    if let Some(p) = &mut app.prompt {
         p.card = card;
         p.ok = ok;
         p.cancel = cancel;
     }
+}
+
+/// The keyboard-shortcuts card (F1). Any click or key closes it.
+fn paint_help(app: &mut App, cv: &mut Canvas) {
+    use super::commands::Cmd;
+    if !app.help {
+        return;
+    }
+    const COLUMNS: [&[Cmd]; 2] = [
+        &[Cmd::Open, Cmd::Save, Cmd::SaveAs, Cmd::Print, Cmd::Close, Cmd::Undo, Cmd::Redo, Cmd::Copy, Cmd::PasteImage, Cmd::Search, Cmd::GoToPage, Cmd::More],
+        &[
+            Cmd::Tool(Tool::Pan),
+            Cmd::Tool(Tool::Select),
+            Cmd::Tool(Tool::Edit),
+            Cmd::Tool(Tool::Highlight),
+            Cmd::Tool(Tool::StampCheck),
+            Cmd::Tool(Tool::StampCross),
+            Cmd::RotateCw,
+            Cmd::MovePageUp,
+            Cmd::MovePageDown,
+            Cmd::DeletePage,
+            Cmd::FitWidth,
+            Cmd::ToggleSidebar,
+        ],
+    ];
+    let t = cv.t;
+    let s = cv.g.scaler();
+    cv.blend(RECT::new(0, app.toolbar_h, app.width, app.height), rgb(0, 0, 0), if t.dark { 110 } else { 70 });
+    let avail = app.height - app.toolbar_h - s(24);
+    let rows = COLUMNS[0].len() as i32;
+    // On a short window the rows move closer together rather than off the card.
+    let row_h = s(26).min((avail - s(96)) / rows).max(s(14));
+    let w = s(620).min(app.width - s(32));
+    let h = s(96) + rows * row_h;
+    let card = RECT::xywh((app.width - w) / 2, app.toolbar_h + ((app.height - app.toolbar_h - h) / 2).max(s(8)), w, h);
+    cv.shadow(card, s(8));
+    cv.round(card, s(10), t.card, Some(t.border));
+    cv.text(RECT::xywh(card.left + s(24), card.top + s(12), w - s(48), s(32)), "Keyboard shortcuts", Font::Title, t.text, DT_LEFT);
+    let col_w = (w - s(72)) / 2;
+    for (c, cmds) in COLUMNS.iter().enumerate() {
+        let left = card.left + s(24) + c as i32 * (col_w + s(24));
+        for (i, cmd) in cmds.iter().enumerate() {
+            let row = RECT::xywh(left, card.top + s(52) + i as i32 * row_h, col_w, row_h);
+            let key_w = cv.measure(cmd.keys(), Font::Body) + s(6);
+            cv.text(RECT::new(row.left, row.top, row.right - key_w, row.bottom), cmd.label().trim_end_matches('…'), Font::Body, t.text, DT_LEFT);
+            cv.text(row, cmd.keys(), Font::Body, t.text_dim, DT_RIGHT);
+        }
+    }
+    let foot = RECT::new(card.left + s(24), card.bottom - s(38), card.right - s(24), card.bottom - s(10));
+    cv.text(foot, "Ctrl+scroll zooms  ·  Alt+← goes back after a link  ·  Esc closes this", Font::Small, t.text_faint, DT_LEFT);
 }
 
 fn paint_welcome(app: &mut App, cv: &mut Canvas) {

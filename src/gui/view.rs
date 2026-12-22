@@ -336,6 +336,12 @@ impl App {
         }
     }
 
+    /// Where a page dropped at client `y` goes: before the page with this index (or at the end).
+    pub fn thumb_drop_slot(&self, y: i32) -> usize {
+        let y = y - self.toolbar_h + self.sidebar_scroll;
+        self.thumb_slots.partition_point(|r| r.center().1 < y)
+    }
+
     /// Thumbnail rect on screen (sidebar coordinates translated into the client area).
     pub fn thumb_rect(&self, idx: usize) -> Option<RECT> {
         self.thumb_slots.get(idx).map(|r| r.offset(0, self.toolbar_h - self.sidebar_scroll))

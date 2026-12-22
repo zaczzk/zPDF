@@ -376,6 +376,27 @@ pub fn get_clipboard_image_bgra() -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+/// The text on the Windows clipboard, if there is any.
+pub fn get_clipboard_text() -> Option<String> {
+    let _clip = ClipboardGuard::open()?;
+    unsafe {
+        let h_data = GetClipboardData(CF_UNICODETEXT);
+        if h_data.is_null() {
+            return None;
+        }
+        let data = GlobalLock(h_data) as *const u16;
+        if data.is_null() {
+            return None;
+        }
+        // Whoever put it there may have left out the terminator, so stop at the block's end too.
+        let units = std::slice::from_raw_parts(data, GlobalSize(h_data) / 2);
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]);
+        GlobalUnlock(h_data);
+        Some(text)
+    }
+}
+
 /// Copies a string onto the Windows clipboard as `CF_UNICODETEXT`.
 pub fn set_clipboard_text(text: &str) -> bool {
     if text.is_empty() {

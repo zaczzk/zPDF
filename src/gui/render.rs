@@ -178,20 +178,6 @@ impl RenderCache {
     }
 }
 
-/// Loads a page outside the cache (thumbnails, printing), registered with the form layer for the
-/// duration of `f` so form fields draw and no dangling page view is left behind.
-pub fn with_temp_page<R>(doc: &PdfDocument, form: Option<&PdfFormEnv>, idx: usize, f: impl FnOnce(&PdfPage) -> R) -> Option<R> {
-    let page = doc.load_page(idx).ok()?;
-    if let Some(fm) = form {
-        fm.on_after_load_page(&page);
-    }
-    let r = f(&page);
-    if let Some(fm) = form {
-        fm.on_before_close_page(&page);
-    }
-    Some(r)
-}
-
 /// Keeps recently used pages loaded so we don't re-parse content streams on every paint or mouse
 /// move, and so AcroForm fields keep their focus between events (PDFium tracks form state per
 /// loaded page).
@@ -225,6 +211,25 @@ impl PageCache {
             self.pages.push((idx, page));
         }
         self.pages.last().map(|(_, p)| p)
+    }
+
+    /// Uses page `idx` once (thumbnails, printing) without disturbing which pages stay loaded.
+    ///
+    /// A page that is already open must be reused: PDFium's form layer refreshes only the copy it
+    /// saw last, so a second one would leave the page on screen showing old field contents.
+    pub fn with_page<R>(&self, doc: &PdfDocument, form: Option<&PdfFormEnv>, idx: usize, f: impl FnOnce(&PdfPage) -> R) -> Option<R> {
+        if let Some((_, page)) = self.pages.iter().find(|(i, _)| *i == idx) {
+            return Some(f(page));
+        }
+        let page = doc.load_page(idx).ok()?;
+        if let Some(fm) = form {
+            fm.on_after_load_page(&page);
+        }
+        let r = f(&page);
+        if let Some(fm) = form {
+            fm.on_before_close_page(&page);
+        }
+        Some(r)
     }
 
     /// Drops a page handle after it was modified through another handle, so it gets re-parsed.

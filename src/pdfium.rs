@@ -19,7 +19,18 @@ extern "system" {
     fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: *mut c_void, dw_flags: u32) -> HMODULE;
     fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const c_char) -> FARPROC;
     fn FreeLibrary(h_module: HMODULE) -> i32;
+    fn ReplaceFileW(
+        replaced: *const u16,
+        replacement: *const u16,
+        backup: *const u16,
+        flags: u32,
+        exclude: *mut c_void,
+        reserved: *mut c_void,
+    ) -> i32;
 }
+
+const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x2;
+const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x4;
 
 const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 
@@ -78,6 +89,11 @@ pub const FPDFBitmap_BGRA: c_int = 4;
 /// Render flags.
 pub const FPDF_ANNOT: c_int = 0x01;
 pub const FPDF_LCD_TEXT: c_int = 0x02;
+pub const FPDF_PRINTING: c_int = 0x800;
+/// How pages are drawn on screen: annotations plus ClearType text.
+const SCREEN_FLAGS: c_int = FPDF_ANNOT | FPDF_LCD_TEXT;
+/// How pages are drawn for paper: print appearance, no coloured ClearType fringes.
+const PRINT_FLAGS: c_int = FPDF_ANNOT | FPDF_PRINTING;
 
 /// Annotation subtype / color type.
 pub const FPDF_ANNOT_HIGHLIGHT: c_int = 9;
@@ -87,11 +103,18 @@ const FPDFANNOT_COLORTYPE_Color: c_int = 0;
 pub const FWL_EVENTFLAG_ShiftKey: i32 = 1 << 0;
 pub const FWL_EVENTFLAG_ControlKey: i32 = 1 << 1;
 
-const FPDF_NO_INCREMENTAL: c_int = 2;
+const FPDF_NO_INCREMENTAL: c_int = 1 << 1;
+/// Keeps only the used glyphs of fonts embedded for newly typed text.
+const FPDF_SUBSET_NEW_FONTS: c_int = 1 << 3;
 
-/// FPDF_FORMFILLINFO, version 1 layout (fpdf_formfill.h). zPDF installs no
-/// callbacks, so the 15 typed callback slots between `version` and
-/// `m_pJsPlatform` are kept as nullable pointers in header order.
+const FPDF_FONT_TRUETYPE: c_int = 2;
+const FPDF_FORMFIELD_COMBOBOX: c_int = 4;
+const FPDF_FORMFIELD_TEXTFIELD: c_int = 6;
+const FPDF_ANNOT_WIDGET: c_int = 20;
+
+/// FPDF_FORMFILLINFO, version 1 layout (fpdf_formfill.h). zPDF only installs FFI_OnChange, so
+/// the 15 typed callback slots between `version` and `m_pJsPlatform` are kept as nullable
+/// pointers in header order.
 #[repr(C)]
 pub(crate) struct FPDF_FORMFILLINFO {
     version: c_int,
@@ -101,6 +124,22 @@ pub(crate) struct FPDF_FORMFILLINFO {
     // FFI_DoGoToAction
     callbacks: [Option<unsafe extern "C" fn()>; 15],
     m_pJsPlatform: *mut c_void,
+}
+
+/// Slot of FFI_OnChange in `callbacks`: "called when the document is changed" by form input.
+const FFI_ON_CHANGE: usize = 7;
+
+/// What PDFium gets a pointer to: its struct first, then our change counter.
+#[repr(C)]
+struct FormHost {
+    info: FPDF_FORMFILLINFO,
+    changes: std::cell::Cell<u64>,
+}
+
+unsafe extern "C" fn form_changed(info: *mut FPDF_FORMFILLINFO) {
+    if let Some(host) = (info as *const FormHost).as_ref() {
+        host.changes.set(host.changes.get() + 1);
+    }
 }
 
 #[repr(C)]
@@ -239,6 +278,9 @@ pdfium_exports! {
     fn FPDFPage_SetRotation(FPDF_PAGE, c_int);
     fn FPDFPage_New(FPDF_DOCUMENT, c_int, f64, f64) -> FPDF_PAGE;
     fn FPDFPage_Delete(FPDF_DOCUMENT, c_int);
+    fn FPDF_MovePages(FPDF_DOCUMENT, *const c_int, c_ulong, c_int) -> FPDF_BOOL;
+    fn FPDF_ImportPagesByIndex(FPDF_DOCUMENT, FPDF_DOCUMENT, *const c_int, c_ulong, c_int) -> FPDF_BOOL;
+    fn FPDF_GetSignatureCount(FPDF_DOCUMENT) -> c_int;
     fn FPDFPage_GenerateContent(FPDF_PAGE) -> FPDF_BOOL;
     fn FPDF_DeviceToPage(FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, c_int, c_int, *mut f64, *mut f64) -> FPDF_BOOL;
     fn FPDF_PageToDevice(FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, f64, f64, *mut c_int, *mut c_int) -> FPDF_BOOL;
@@ -299,6 +341,7 @@ pdfium_exports! {
     fn FPDFTextObj_GetFontSize(FPDF_PAGEOBJECT, *mut f32) -> FPDF_BOOL;
     fn FPDFText_SetText(FPDF_PAGEOBJECT, *const u16) -> FPDF_BOOL;
     fn FPDFText_LoadStandardFont(FPDF_DOCUMENT, *const c_char) -> FPDF_FONT;
+    fn FPDFText_LoadFont(FPDF_DOCUMENT, *const u8, u32, c_int, FPDF_BOOL) -> FPDF_FONT;
     fn FPDFFont_Close(FPDF_FONT);
     fn FPDFPageObj_CreateTextObj(FPDF_DOCUMENT, FPDF_FONT, f32) -> FPDF_PAGEOBJECT;
     fn FPDFPageObj_NewImageObj(FPDF_DOCUMENT) -> FPDF_PAGEOBJECT;
@@ -321,6 +364,13 @@ pdfium_exports! {
     fn FPDFAnnot_AppendAttachmentPoints(FPDF_ANNOTATION, *const FS_QUADPOINTSF) -> FPDF_BOOL;
     fn FPDFAnnot_SetRect(FPDF_ANNOTATION, *const RectF) -> FPDF_BOOL;
     fn FPDFAnnot_GetRect(FPDF_ANNOTATION, *mut RectF) -> FPDF_BOOL;
+    fn FPDFAnnot_GetSubtype(FPDF_ANNOTATION) -> c_int;
+    fn FPDFAnnot_HasKey(FPDF_ANNOTATION, *const c_char) -> FPDF_BOOL;
+    fn FPDFAnnot_SetStringValue(FPDF_ANNOTATION, *const c_char, *const u16) -> FPDF_BOOL;
+    fn FPDFAnnot_GetFormFieldType(FPDF_FORMHANDLE, FPDF_ANNOTATION) -> c_int;
+    fn FPDFAnnot_GetFormFieldValue(FPDF_FORMHANDLE, FPDF_ANNOTATION, *mut u16, c_ulong) -> c_ulong;
+    fn FPDFAnnot_GetFormFieldFlags(FPDF_FORMHANDLE, FPDF_ANNOTATION) -> c_int;
+    fn FPDFAnnot_SetFormFieldFlags(FPDF_FORMHANDLE, FPDF_ANNOTATION, c_int) -> FPDF_BOOL;
 
     fn FPDFDOC_InitFormFillEnvironment(FPDF_DOCUMENT, *mut FPDF_FORMFILLINFO) -> FPDF_FORMHANDLE;
     fn FPDFDOC_ExitFormFillEnvironment(FPDF_FORMHANDLE);
@@ -335,6 +385,14 @@ pdfium_exports! {
     fn FORM_OnKeyUp(FPDF_FORMHANDLE, FPDF_PAGE, c_int, c_int) -> FPDF_BOOL;
     fn FORM_OnChar(FPDF_FORMHANDLE, FPDF_PAGE, c_int, c_int) -> FPDF_BOOL;
     fn FORM_ForceToKillFocus(FPDF_FORMHANDLE) -> FPDF_BOOL;
+    fn FORM_SetFocusedAnnot(FPDF_FORMHANDLE, FPDF_ANNOTATION) -> FPDF_BOOL;
+    fn FORM_GetSelectedText(FPDF_FORMHANDLE, FPDF_PAGE, *mut c_void, c_ulong) -> c_ulong;
+    fn FORM_ReplaceSelection(FPDF_FORMHANDLE, FPDF_PAGE, *const u16);
+    fn FORM_SelectAllText(FPDF_FORMHANDLE, FPDF_PAGE) -> FPDF_BOOL;
+    fn FORM_Undo(FPDF_FORMHANDLE, FPDF_PAGE) -> FPDF_BOOL;
+    fn FORM_Redo(FPDF_FORMHANDLE, FPDF_PAGE) -> FPDF_BOOL;
+    fn FPDF_SetFormFieldHighlightColor(FPDF_FORMHANDLE, c_int, c_ulong);
+    fn FPDF_SetFormFieldHighlightAlpha(FPDF_FORMHANDLE, u8);
     fn FPDFPage_HasFormFieldAtPoint(FPDF_FORMHANDLE, FPDF_PAGE, f64, f64) -> c_int;
     fn FORM_GetFocusedAnnot(FPDF_FORMHANDLE, *mut c_int, *mut FPDF_ANNOTATION) -> FPDF_BOOL;
     fn FPDF_FFLDraw(FPDF_FORMHANDLE, FPDF_BITMAP, FPDF_PAGE, c_int, c_int, c_int, c_int, c_int, c_int);
@@ -402,8 +460,10 @@ impl PdfiumLibrary {
             .map_err(|e| format!("PDFium failed to open {}: {}", path.display(), e))
     }
 
-    pub fn open_document_from_bytes(&self, bytes: Vec<u8>) -> Result<PdfDocument, String> {
-        self.load_from_memory(bytes, None)
+    /// `password` is needed when the bytes were saved from an encrypted document: saving keeps
+    /// the encryption, so its snapshots can only be reopened with the original password.
+    pub fn open_document_from_bytes(&self, bytes: Vec<u8>, password: Option<&str>) -> Result<PdfDocument, String> {
+        self.load_from_memory(bytes, password)
             .map_err(|e| format!("PDFium failed to load document from memory: {}", e))
     }
 
@@ -568,6 +628,45 @@ impl PdfDocument {
         true
     }
 
+    /// Moves the page at `from` so that it ends up at index `to`.
+    pub fn move_page(&self, from: usize, to: usize) -> Result<(), String> {
+        let count = self.page_count();
+        if from >= count || to >= count {
+            return Err("page out of range".to_string());
+        }
+        let index = from as c_int;
+        if unsafe { (self.api.FPDF_MovePages)(self.raw, &index, 1, to as c_int) } == 0 {
+            return Err("PDFium could not move the page".to_string());
+        }
+        Ok(())
+    }
+
+    /// Copies `pages` of `source` into this document, starting at index `at`.
+    pub fn import_pages(&self, source: &PdfDocument, pages: &[usize], at: usize) -> Result<(), String> {
+        if pages.is_empty() {
+            return Err("no pages to copy".to_string());
+        }
+        let indices: Vec<c_int> = pages.iter().map(|&p| p as c_int).collect();
+        let ok = unsafe { (self.api.FPDF_ImportPagesByIndex)(self.raw, source.raw, indices.as_ptr(), indices.len() as c_ulong, at as c_int) };
+        if ok == 0 {
+            return Err("PDFium could not copy the pages".to_string());
+        }
+        Ok(())
+    }
+
+    /// Number of digital signatures. Any rewrite of the file invalidates them.
+    pub fn signature_count(&self) -> usize {
+        unsafe { (self.api.FPDF_GetSignatureCount)(self.raw) }.max(0) as usize
+    }
+
+    /// Embeds a TrueType font as a Unicode (CID) font. Same ownership rules as
+    /// `load_standard_font`. Only the glyphs in use are kept when the document is saved.
+    pub fn load_truetype_font(&self, data: &[u8]) -> Option<FPDF_FONT> {
+        let len = u32::try_from(data.len()).ok()?;
+        let font = unsafe { (self.api.FPDFText_LoadFont)(self.raw, data.as_ptr(), len, FPDF_FONT_TRUETYPE, 1) };
+        (!font.is_null()).then_some(font)
+    }
+
     /// Loads one of the 14 standard PDF fonts. The caller owns the handle and
     /// should release it with `close_font` once every text object created from
     /// it has been inserted into a page.
@@ -599,28 +698,37 @@ impl PdfDocument {
     }
 
     pub fn init_form_env(&self) -> Option<PdfFormEnv> {
-        let mut form_info = Box::new(FPDF_FORMFILLINFO {
-            version: 1,
-            callbacks: [None; 15],
-            m_pJsPlatform: ptr::null_mut(),
+        let mut callbacks: [Option<unsafe extern "C" fn()>; 15] = [None; 15];
+        callbacks[FFI_ON_CHANGE] = Some(unsafe {
+            std::mem::transmute::<unsafe extern "C" fn(*mut FPDF_FORMFILLINFO), unsafe extern "C" fn()>(form_changed)
         });
-        let handle = unsafe { (self.api.FPDFDOC_InitFormFillEnvironment)(self.raw, &mut *form_info) };
+        // Owned as a raw pointer: PDFium keeps and calls back through it for as long as the handle lives.
+        let host = Box::into_raw(Box::new(FormHost {
+            info: FPDF_FORMFILLINFO { version: 1, callbacks, m_pJsPlatform: ptr::null_mut() },
+            changes: std::cell::Cell::new(0),
+        }));
+        let handle = unsafe { (self.api.FPDFDOC_InitFormFillEnvironment)(self.raw, host as *mut FPDF_FORMFILLINFO) };
         if handle.is_null() {
+            drop(unsafe { Box::from_raw(host) });
             return None;
         }
         unsafe {
             (self.api.FORM_DoDocumentOpenAction)(handle);
             (self.api.FORM_DoDocumentJSAction)(handle);
+            // Tint fillable fields so people can see where to type (0 = every field type).
+            (self.api.FPDF_SetFormFieldHighlightColor)(handle, 0, 0xF68D4C);
+            (self.api.FPDF_SetFormFieldHighlightAlpha)(handle, FORM_TINT_ALPHA);
         }
         Some(PdfFormEnv {
             raw: handle,
-            _form_info: form_info,
+            host,
             api: Arc::clone(&self.api),
         })
     }
 
     /// Saves atomically: the PDF is written to a temporary file in the target's
-    /// directory, flushed, and then renamed over the target (replacing it).
+    /// directory, flushed, and then swapped in for the target. An existing file
+    /// keeps its permissions, attributes and creation date.
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let bytes = self.save_to_bytes()?;
         let file_name = path.file_name().ok_or_else(|| format!("Invalid output path: {}", path.display()))?;
@@ -633,11 +741,11 @@ impl PdfDocument {
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp_path, path)
+            replace_file(&tmp_path, path)
         };
         write().map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
-            format!("Failed to save {}: {}", path.display(), e)
+            e.to_string()
         })
     }
 
@@ -659,7 +767,7 @@ impl PdfDocument {
             writer: FPDF_FILEWRITE { version: 1, WriteBlock: write_block },
             buffer: Vec::with_capacity(64 * 1024),
         };
-        let ok = unsafe { (self.api.FPDF_SaveAsCopy)(self.raw, &mut stream.writer, FPDF_NO_INCREMENTAL) };
+        let ok = unsafe { (self.api.FPDF_SaveAsCopy)(self.raw, &mut stream.writer, FPDF_NO_INCREMENTAL | FPDF_SUBSET_NEW_FONTS) };
         if ok == 0 {
             return Err(format!("FPDF_SaveAsCopy failed: {}", last_error_message(&self.api)));
         }
@@ -667,22 +775,47 @@ impl PdfDocument {
     }
 }
 
+/// Puts `tmp` in place of `target`. `ReplaceFileW` keeps the target's security descriptor,
+/// attributes and alternate streams; file systems without it (some network shares) and new files
+/// use a plain rename, which is just as atomic.
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    if target.exists() {
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
+        let (to, from) = (wide(target), wide(tmp));
+        let flags = REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS;
+        if unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), ptr::null(), flags, ptr::null_mut(), ptr::null_mut()) } != 0 {
+            return Ok(());
+        }
+    }
+    std::fs::rename(tmp, target)
+}
+
 // --- Form fill environment ---
+
+const FORM_TINT_ALPHA: u8 = 38;
 
 pub struct PdfFormEnv {
     pub raw: FPDF_FORMHANDLE,
-    /// PDFium keeps a pointer to this struct for the lifetime of the handle.
-    _form_info: Box<FPDF_FORMFILLINFO>,
+    host: *mut FormHost,
     api: Arc<PdfiumApi>,
 }
 
 impl Drop for PdfFormEnv {
     fn drop(&mut self) {
-        unsafe { (self.api.FPDFDOC_ExitFormFillEnvironment)(self.raw) };
+        unsafe {
+            (self.api.FPDFDOC_ExitFormFillEnvironment)(self.raw);
+            drop(Box::from_raw(self.host));
+        }
     }
 }
 
 impl PdfFormEnv {
+    /// Counts changes PDFium has made to field values, so callers can tell a click that ticked a
+    /// box from one that only moved the focus.
+    pub fn changes(&self) -> u64 {
+        unsafe { (*self.host).changes.get() }
+    }
+
     pub fn on_after_load_page(&self, page: &PdfPage) {
         unsafe { (self.api.FORM_OnAfterLoadPage)(page.raw, self.raw) };
     }
@@ -725,6 +858,85 @@ impl PdfFormEnv {
         unsafe { (self.api.FORM_ForceToKillFocus)(self.raw) != 0 }
     }
 
+    /// Text selected in the focused field.
+    pub fn selected_text(&self, page: &PdfPage) -> String {
+        let bytes = unsafe { (self.api.FORM_GetSelectedText)(self.raw, page.raw, ptr::null_mut(), 0) };
+        if bytes <= 2 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        unsafe { (self.api.FORM_GetSelectedText)(self.raw, page.raw, buf.as_mut_ptr() as *mut c_void, bytes) };
+        String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string()
+    }
+
+    /// Replaces the selection in the focused field (or inserts at the caret).
+    pub fn replace_selection(&self, page: &PdfPage, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { (self.api.FORM_ReplaceSelection)(self.raw, page.raw, wide.as_ptr()) };
+    }
+
+    pub fn select_all(&self, page: &PdfPage) -> bool {
+        unsafe { (self.api.FORM_SelectAllText)(self.raw, page.raw) != 0 }
+    }
+
+    /// Undoes (or redoes) typing in the focused field.
+    pub fn undo_typing(&self, page: &PdfPage, redo: bool) -> bool {
+        unsafe { (if redo { self.api.FORM_Redo } else { self.api.FORM_Undo })(self.raw, page.raw) != 0 }
+    }
+
+    fn field_value(&self, annot: FPDF_ANNOTATION) -> String {
+        let get = self.api.FPDFAnnot_GetFormFieldValue;
+        let bytes = unsafe { get(self.raw, annot, ptr::null_mut(), 0) };
+        if bytes <= 2 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        unsafe { get(self.raw, annot, buf.as_mut_ptr(), bytes) };
+        String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string()
+    }
+
+    /// Erases what was typed into the form field behind annotation `index`. Removing the
+    /// annotation alone would leave the value readable in the document's field list. Fails if any
+    /// of it is still there afterwards, so a redaction never reports success on a leak.
+    pub fn erase_field_value(&self, page: &PdfPage, index: usize) -> Result<(), String> {
+        let api = &self.api;
+        let annot = unsafe { (api.FPDFPage_GetAnnot)(page.raw, index as c_int) };
+        if annot.is_null() {
+            return Ok(());
+        }
+        let result = (|| unsafe {
+            if (api.FPDFAnnot_GetSubtype)(annot) != FPDF_ANNOT_WIDGET {
+                return Ok(());
+            }
+            let kind = (api.FPDFAnnot_GetFormFieldType)(self.raw, annot);
+            // Clear it the way a person would, which also reaches a value stored on a parent field
+            // shared by several boxes. Read-only fields refuse focus, so lift that flag meanwhile.
+            if matches!(kind, FPDF_FORMFIELD_TEXTFIELD | FPDF_FORMFIELD_COMBOBOX) && !self.field_value(annot).is_empty() {
+                let flags = (api.FPDFAnnot_GetFormFieldFlags)(self.raw, annot);
+                if flags & 1 != 0 {
+                    (api.FPDFAnnot_SetFormFieldFlags)(self.raw, annot, flags & !1);
+                }
+                if (api.FORM_SetFocusedAnnot)(self.raw, annot) != 0 {
+                    (api.FORM_SelectAllText)(self.raw, page.raw);
+                    (api.FORM_ReplaceSelection)(self.raw, page.raw, [0u16].as_ptr());
+                    (api.FORM_ForceToKillFocus)(self.raw);
+                }
+                if flags & 1 != 0 {
+                    (api.FPDFAnnot_SetFormFieldFlags)(self.raw, annot, flags);
+                }
+            }
+            blank_annot_keys(api, annot, &[c"V", c"DV", c"RV", c"TU"]);
+            // Check boxes and radio buttons report an export name such as "Off"; only typed or
+            // chosen text can carry private data.
+            if kind >= FPDF_FORMFIELD_COMBOBOX && !self.field_value(annot).is_empty() {
+                return Err("a form field here can't be erased safely, so nothing was redacted".to_string());
+            }
+            Ok(())
+        })();
+        unsafe { (api.FPDFPage_CloseAnnot)(annot) };
+        result
+    }
+
     /// True when a form field / annotation currently has keyboard focus.
     pub fn has_focus(&self) -> bool {
         let mut page_index: c_int = -1;
@@ -735,6 +947,15 @@ impl PdfFormEnv {
         }
         unsafe { (self.api.FPDFPage_CloseAnnot)(annot) };
         ok != 0
+    }
+}
+
+/// Sets the given text entries of an annotation to an empty string where present.
+unsafe fn blank_annot_keys(api: &PdfiumApi, annot: FPDF_ANNOTATION, keys: &[&std::ffi::CStr]) {
+    for key in keys {
+        if (api.FPDFAnnot_HasKey)(annot, key.as_ptr()) != 0 {
+            (api.FPDFAnnot_SetStringValue)(annot, key.as_ptr(), [0u16].as_ptr());
+        }
     }
 }
 
@@ -818,6 +1039,18 @@ impl PdfPage {
         (ok != 0).then_some(rect)
     }
 
+    /// Blanks the comment text of annotation `index`. A leftover pop-up or reply can keep a removed
+    /// annotation alive in the file, so its text has to go first.
+    pub fn erase_annot_text(&self, index: usize) {
+        let annot = unsafe { (self.api.FPDFPage_GetAnnot)(self.raw, index as c_int) };
+        if !annot.is_null() {
+            unsafe {
+                blank_annot_keys(&self.api, annot, &[c"Contents", c"RC", c"Subj"]);
+                (self.api.FPDFPage_CloseAnnot)(annot);
+            }
+        }
+    }
+
     pub fn remove_annot(&self, index: usize) -> bool {
         unsafe { (self.api.FPDFPage_RemoveAnnot)(self.raw, index as c_int) != 0 }
     }
@@ -879,20 +1112,22 @@ impl PdfPage {
     /// Renders the page into a `width`×`height` BGRA buffer. `rotate` is an
     /// extra rotation on top of the page's own /Rotate (which PDFium applies itself).
     pub fn render_into_buffer(&self, buffer: &mut [u8], width: i32, height: i32, stride: i32, rotate: i32, flags: i32) -> Result<(), String> {
-        self.render_impl(buffer, width, height, stride, (0, 0, width, height), rotate, flags, None)
+        self.render_impl(buffer, width, height, stride, (0, 0, width, height), rotate, flags | SCREEN_FLAGS, None)
     }
 
-    pub fn render_into_buffer_ex(
-        &self,
-        buffer: &mut [u8],
-        width: i32,
-        height: i32,
-        stride: i32,
-        rotate: i32,
-        flags: i32,
-        form_handle: Option<FPDF_FORMHANDLE>,
-    ) -> Result<(), String> {
-        self.render_impl(buffer, width, height, stride, (0, 0, width, height), rotate, flags, form_handle)
+    /// Renders the whole page for paper into a `width`×`height` BGRA buffer, turned by `rotate`
+    /// quarter turns clockwise on top of its own /Rotate.
+    pub fn render_for_print(&self, buffer: &mut [u8], width: i32, height: i32, rotate: i32, form: Option<&PdfFormEnv>) -> Result<(), String> {
+        // The on-screen field tint must not end up on paper.
+        let tint = |alpha: u8| {
+            if let Some(f) = form {
+                unsafe { (self.api.FPDF_SetFormFieldHighlightAlpha)(f.raw, alpha) };
+            }
+        };
+        tint(0);
+        let result = self.render_impl(buffer, width, height, width * 4, (0, 0, width, height), rotate, PRINT_FLAGS, form.map(|f| f.raw));
+        tint(FORM_TINT_ALPHA);
+        result
     }
 
     /// Renders the page scaled to `size_x`×`size_y` device pixels with its
@@ -911,7 +1146,7 @@ impl PdfPage {
         size_y: i32,
         form: Option<FPDF_FORMHANDLE>,
     ) -> Result<(), String> {
-        self.render_impl(buffer, buf_w, buf_h, stride, (start_x, start_y, size_x, size_y), 0, 0, form)
+        self.render_impl(buffer, buf_w, buf_h, stride, (start_x, start_y, size_x, size_y), 0, SCREEN_FLAGS, form)
     }
 
     fn render_impl(
@@ -939,7 +1174,6 @@ impl PdfPage {
                 return Err("FPDFBitmap_CreateEx failed".to_string());
             }
             (api.FPDFBitmap_FillRect)(bitmap, 0, 0, buf_w, buf_h, 0xFFFF_FFFF);
-            let flags = flags | FPDF_ANNOT | FPDF_LCD_TEXT;
             (api.FPDF_RenderPageBitmap)(bitmap, self.raw, start_x, start_y, size_x, size_y, rotate, flags);
             if let Some(h_form) = form {
                 (api.FPDF_FFLDraw)(h_form, bitmap, self.raw, start_x, start_y, size_x, size_y, rotate, flags);

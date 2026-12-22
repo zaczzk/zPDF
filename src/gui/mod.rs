@@ -3,16 +3,21 @@
 //! - `app`: state;  `view`: layout, scrolling, zoom;  `render`: tile/preview/thumbnail caches
 //! - `paint`, `toolbar`, `search`: drawing;  `input`: window procedure and mouse/keyboard
 //! - `commands`: every action and shortcut;  `doc_ops`: document edits and undo/redo
-//! - `gfx`, `theme`, `win32`: drawing helpers, colours, raw bindings;  `settings`, `print`
+//! - `gfx`, `theme`, `win32`: drawing helpers, colours, raw bindings;  `settings`, `print`, `menu`
+//! - `recovery`, `disk`, `crash`: unsaved work across crashes and shutdowns
 
 mod app;
 mod commands;
+mod crash;
+mod disk;
 mod doc_ops;
 mod gfx;
 mod input;
+mod menu;
 mod nav;
 mod paint;
 mod print;
+mod recovery;
 mod render;
 mod search;
 mod settings;
@@ -20,6 +25,8 @@ mod theme;
 mod toolbar;
 mod view;
 pub mod win32;
+
+pub use recovery::valid_id as valid_recovery_id;
 
 use app::App;
 use std::path::PathBuf;
@@ -35,9 +42,28 @@ pub(crate) fn app_ptr() -> *mut App {
     unsafe { APP }
 }
 
-pub fn run(pdfium: Arc<crate::pdfium::PdfiumLibrary>, initial: Option<PathBuf>) -> Result<(), String> {
+/// What to show first.
+pub enum Start {
+    Welcome,
+    File(PathBuf),
+    /// Another window's crash left several documents; this one shows the recovery copy with this id.
+    Recover(String),
+}
+
+/// Forgets the window state and returns its window. Called when the state can't be trusted any
+/// more (a panic): from then on the window procedures do nothing.
+fn detach() -> HWND {
+    unsafe {
+        let app = std::mem::replace(&mut *ptr::addr_of_mut!(APP), ptr::null_mut());
+        if app.is_null() { ptr::null_mut() } else { (*app).hwnd }
+    }
+}
+
+pub fn run(pdfium: Arc<crate::pdfium::PdfiumLibrary>, start: Start) -> Result<(), String> {
+    crash::install();
     unsafe {
         SetProcessDpiAwarenessContext(-4); // per-monitor v2
+        theme::allow_dark_menus();
         let instance = GetModuleHandleW(ptr::null());
         let class = wide("zPDF_Main");
         let icon = LoadIconW(instance, 1 as *const u16);
@@ -100,9 +126,24 @@ pub fn run(pdfium: Arc<crate::pdfium::PdfiumLibrary>, initial: Option<PathBuf>) 
         app.height = rc.height();
         // Show first so any open error (or the password prompt) has a visible owner.
         ShowWindow(hwnd, show);
-        if let Some(path) = initial {
-            doc_ops::open_file(app, &path);
+        match start {
+            Start::Recover(id) => doc_ops::restore(app, &id),
+            Start::Welcome => {
+                doc_ops::offer_recovery(app);
+            }
+            Start::File(path) => {
+                // Restored work takes this window; the file that was asked for gets its own.
+                if doc_ops::offer_recovery(app) {
+                    let restored = app.doc.as_ref().and_then(|d| d.path.clone());
+                    if restored.as_deref() != Some(path.as_path()) {
+                        doc_ops::new_window(&[path.as_os_str()]);
+                    }
+                } else {
+                    doc_ops::open_file(app, &path);
+                }
+            }
         }
+        app.timer(app::TIMER_RECOVERY, 3000);
         app.update_title();
         UpdateWindow(hwnd);
 

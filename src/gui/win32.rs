@@ -2,7 +2,9 @@
 
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 pub type HWND = *mut c_void;
 pub type HDC = *mut c_void;
@@ -231,6 +233,12 @@ pub struct WINDOWPLACEMENT {
 }
 
 #[repr(C)]
+pub struct LASTINPUTINFO {
+    pub cbSize: u32,
+    pub dwTime: u32,
+}
+
+#[repr(C)]
 pub struct HIGHCONTRASTW {
     pub cbSize: u32,
     pub dwFlags: u32,
@@ -253,6 +261,10 @@ pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_QUERYENDSESSION: u32 = 0x0011;
+pub const WM_ENDSESSION: u32 = 0x0016;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_SYSCOMMAND: u32 = 0x0112;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_SETCURSOR: u32 = 0x0020;
@@ -349,13 +361,17 @@ pub const TME_LEAVE: u32 = 0x0002;
 pub const MF_STRING: u32 = 0x0000;
 pub const MF_GRAYED: u32 = 0x0001;
 pub const MF_CHECKED: u32 = 0x0008;
+pub const MF_POPUP: u32 = 0x0010;
 pub const MF_SEPARATOR: u32 = 0x0800;
 pub const TPM_RIGHTBUTTON: u32 = 0x0002;
 pub const TPM_RETURNCMD: u32 = 0x0100;
+pub const SC_KEYMENU: usize = 0xF100;
+pub const PM_REMOVE: u32 = 0x0001;
 pub const MB_YESNO: u32 = 0x04;
 pub const MB_YESNOCANCEL: u32 = 0x03;
 pub const MB_ICONWARNING: u32 = 0x30;
 pub const MB_ICONERROR: u32 = 0x10;
+pub const MB_ICONINFORMATION: u32 = 0x40;
 pub const MB_DEFBUTTON2: u32 = 0x100;
 pub const IDYES: i32 = 6;
 pub const IDNO: i32 = 7;
@@ -386,6 +402,7 @@ pub const VK_UP: i32 = 0x26;
 pub const VK_RIGHT: i32 = 0x27;
 pub const VK_DOWN: i32 = 0x28;
 pub const VK_DELETE: i32 = 0x2E;
+pub const VK_F1: i32 = 0x70;
 pub const VK_F3: i32 = 0x72;
 pub const VK_F9: i32 = 0x78;
 pub const VK_OEM_PLUS: i32 = 0xBB;
@@ -469,6 +486,13 @@ extern "system" {
     pub fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
     pub fn GetSysColor(nIndex: i32) -> u32;
     pub fn GetDoubleClickTime() -> u32;
+    pub fn IsWindowEnabled(hWnd: HWND) -> i32;
+    pub fn GetDC(hWnd: HWND) -> HDC;
+    pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+    pub fn PeekMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32, wRemoveMsg: u32) -> i32;
+    pub fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> i32;
+    pub fn ShutdownBlockReasonCreate(hWnd: HWND, pwszReason: *const u16) -> i32;
+    pub fn ShutdownBlockReasonDestroy(hWnd: HWND) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -571,6 +595,7 @@ extern "system" {
     pub fn DragAcceptFiles(hWnd: HWND, fAccept: i32);
     pub fn DragQueryFileW(hDrop: *mut c_void, iFile: u32, lpszFile: *mut u16, cch: u32) -> u32;
     pub fn DragFinish(hDrop: *mut c_void);
+    pub fn SHAddToRecentDocs(uFlags: u32, pv: *const c_void);
     pub fn ShellExecuteW(hwnd: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
 }
 
@@ -578,6 +603,9 @@ extern "system" {
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
+    pub fn GetTickCount() -> u32;
+    pub fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    pub fn RegisterApplicationRestart(pwzCommandline: *const u16, dwFlags: u32) -> i32;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +614,11 @@ extern "system" {
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Null-terminated UTF-16 of a path, exactly as Windows gave it (no lossy round trip).
+pub fn wide_os(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -625,34 +658,87 @@ pub fn message_box(hwnd: HWND, caption: &str, text: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(hwnd, t.as_ptr(), c.as_ptr(), flags) }
 }
 
-/// Builds a popup menu from `(id, label, flags)` items (id 0 = separator) and returns the chosen id.
-pub fn popup_menu(hwnd: HWND, x: i32, y: i32, items: &[(usize, &str, u32)]) -> usize {
+/// One entry of a popup menu.
+pub enum MenuItem {
+    /// Id returned when chosen, label (a tab separates the shortcut), MF_CHECKED / MF_GRAYED.
+    Item(usize, String, u32),
+    Sub(&'static str, Vec<MenuItem>),
+    Separator,
+}
+
+unsafe fn build_menu(items: &[MenuItem]) -> HMENU {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return menu;
+    }
+    for item in items {
+        match item {
+            MenuItem::Item(id, label, flags) => {
+                AppendMenuW(menu, MF_STRING | flags, *id, wide(label).as_ptr());
+            }
+            MenuItem::Sub(label, children) => {
+                let sub = build_menu(children);
+                if !sub.is_null() && AppendMenuW(menu, MF_POPUP, sub as usize, wide(label).as_ptr()) == 0 {
+                    DestroyMenu(sub);
+                }
+            }
+            MenuItem::Separator => {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+        }
+    }
+    menu
+}
+
+/// Shows a popup menu at a client position and returns the chosen id (0 = nothing chosen).
+pub fn show_menu(hwnd: HWND, x: i32, y: i32, items: &[MenuItem]) -> usize {
     unsafe {
-        let menu = CreatePopupMenu();
+        let menu = build_menu(items);
         if menu.is_null() {
             return 0;
-        }
-        for &(id, label, flags) in items {
-            if id == 0 {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            } else {
-                let w = wide(label);
-                AppendMenuW(menu, MF_STRING | flags, id, w.as_ptr());
-            }
         }
         let mut pt = POINT { x, y };
         ClientToScreen(hwnd, &mut pt);
         let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, std::ptr::null());
-        DestroyMenu(menu);
+        DestroyMenu(menu); // submenus go with it
         cmd.max(0) as usize
     }
 }
 
+/// `show_menu` for flat menus: `(id, label, flags)`, id 0 = separator.
+pub fn popup_menu(hwnd: HWND, x: i32, y: i32, items: &[(usize, &str, u32)]) -> usize {
+    let items: Vec<MenuItem> = items.iter().map(|&(id, label, flags)| if id == 0 { MenuItem::Separator } else { MenuItem::Item(id, label.to_string(), flags) }).collect();
+    show_menu(hwnd, x, y, &items)
+}
+
+/// Path of the first file in a drop, however long it is.
+pub fn dropped_path(hdrop: *mut c_void) -> Option<PathBuf> {
+    unsafe {
+        let len = DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = if len > 0 { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) as usize } else { 0 };
+        DragFinish(hdrop);
+        (n > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..n])))
+    }
+}
+
+/// True for files whose existence check could stall for seconds (network shares and drives).
+pub fn is_remote(path: &Path) -> bool {
+    let units: Vec<u16> = path.as_os_str().encode_wide().take(3).collect();
+    let slash = |c: u16| c == b'\\' as u16 || c == b'/' as u16;
+    if units.len() >= 2 && slash(units[0]) && slash(units[1]) {
+        return true;
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    units.len() == 3 && units[1] == b':' as u16 && unsafe { GetDriveTypeW([units[0], units[1], b'\\' as u16, 0].as_ptr()) } == DRIVE_REMOTE
+}
+
 /// Shows a common Open/Save dialog and returns the chosen path.
-pub fn file_dialog(hwnd: HWND, save: bool, title: &str, filter: &str, def_ext: Option<&str>, initial: Option<&str>) -> Option<std::path::PathBuf> {
-    let mut buf = [0u16; 2048];
+pub fn file_dialog(hwnd: HWND, save: bool, title: &str, filter: &str, def_ext: Option<&str>, initial: Option<&Path>) -> Option<PathBuf> {
+    // Big enough for the longest path Windows supports.
+    let mut buf = vec![0u16; 32768];
     if let Some(init) = initial {
-        for (i, c) in init.encode_utf16().take(buf.len() - 1).enumerate() {
+        for (i, c) in init.as_os_str().encode_wide().take(buf.len() - 1).enumerate() {
             buf[i] = c;
         }
     }
@@ -673,5 +759,5 @@ pub fn file_dialog(hwnd: HWND, save: bool, title: &str, filter: &str, def_ext: O
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+    Some(PathBuf::from(OsString::from_wide(&buf[..end])))
 }

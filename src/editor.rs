@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 
 use crate::pdfium::{
-    PdfBitmap, PdfDocument, PdfPage, PdfPageObject, RectF, FPDFBitmap_BGRA, FPDF_FILLMODE_NONE,
+    PdfBitmap, PdfDocument, PdfFormEnv, PdfPage, PdfPageObject, RectF, FPDFBitmap_BGRA, FPDF_FILLMODE_NONE,
     FPDF_FILLMODE_WINDING, FPDF_FONT, FPDF_PAGEOBJ_IMAGE,
 };
 
@@ -71,6 +71,11 @@ pub enum EditAction {
         active_page_before: usize,
         active_page_after: usize,
     },
+    /// A page moved to another position; undo moves it back.
+    MovePage {
+        from: usize,
+        to: usize,
+    },
     RotatePage {
         page_index: usize,
         old_rotation: i32,
@@ -98,6 +103,8 @@ pub struct HistoryEntry {
     id: u64,
     pub action: EditAction,
     from_undo: bool,
+    /// What the entry counted for in the budget when it was taken out.
+    size: usize,
 }
 
 /// Default undo history budget.
@@ -189,25 +196,33 @@ impl UndoManager {
     /// Takes the newest action off the undo stack so the caller can apply its inverse, then hand
     /// it back with `finish_undo` (success) or `cancel` (failure, state unchanged).
     pub fn take_undo(&mut self) -> Option<HistoryEntry> {
-        self.undo_stack.pop_back().map(|(id, action)| HistoryEntry { id, action, from_undo: true })
+        self.undo_stack.pop_back().map(|(id, action)| HistoryEntry { id, size: action.approx_bytes(), action, from_undo: true })
     }
 
     /// Takes the next redo action; hand it back with `finish_redo` or `cancel`.
     /// The caller may update the action (e.g. new object indices after re-insertion).
     pub fn take_redo(&mut self) -> Option<HistoryEntry> {
-        self.redo_stack.pop().map(|(id, action)| HistoryEntry { id, action, from_undo: false })
+        self.redo_stack.pop().map(|(id, action)| HistoryEntry { id, size: action.approx_bytes(), action, from_undo: false })
     }
 
     pub fn finish_undo(&mut self, e: HistoryEntry) {
+        self.recount(&e);
         self.redo_stack.push((e.id, e.action));
     }
 
     pub fn finish_redo(&mut self, e: HistoryEntry) {
+        self.recount(&e);
         self.undo_stack.push_back((e.id, e.action));
+    }
+
+    /// Applying an entry may have changed its size.
+    fn recount(&mut self, e: &HistoryEntry) {
+        self.bytes = self.bytes + e.action.approx_bytes() - e.size;
     }
 
     /// Puts an entry back where it came from after it failed to apply.
     pub fn cancel(&mut self, e: HistoryEntry) {
+        self.recount(&e);
         if e.from_undo {
             self.undo_stack.push_back((e.id, e.action));
         } else {
@@ -215,7 +230,19 @@ impl UndoManager {
         }
     }
 
-    fn current_id(&self) -> u64 {
+    /// The action `take_undo` / `take_redo` would return next.
+    pub fn peek(&self, forward: bool) -> Option<&EditAction> {
+        if forward { self.redo_stack.last() } else { self.undo_stack.back() }.map(|(_, a)| a)
+    }
+
+    /// Forgets which state is on disk: the document stays "unsaved" until the next save (used for
+    /// a recovered document, whose content exists nowhere else).
+    pub fn mark_never_saved(&mut self) {
+        self.saved_id = None;
+    }
+
+    /// Identifies the current document state; changes with every edit, undo and redo.
+    pub fn current_id(&self) -> u64 {
         self.undo_stack.back().map_or(self.base_id, |(id, _)| *id)
     }
 
@@ -283,6 +310,43 @@ fn insert_owned(page: &PdfPage, obj: PdfPageObject) -> Result<(), String> {
     }
 }
 
+/// Letters of `wanted` that did not survive being written to the page, because the font has no
+/// glyph for them. PDFium substitutes or drops those silently.
+fn missing_chars(doc: &PdfDocument, page_index: usize, object_index: usize, wanted: &str) -> Vec<char> {
+    let stored = doc.load_page(page_index).ok().and_then(|page| {
+        let text_page = page.load_text_page().ok()?;
+        page.get_object(object_index)?.get_text(&text_page)
+    });
+    let stored = stored.unwrap_or_default();
+    let mut missing: Vec<char> = Vec::new();
+    for c in wanted.chars() {
+        // Hyphens and ligatures are normalised by PDFium's text extraction.
+        let normalised = c.is_whitespace() || c.is_control() || matches!(c, '-' | '\u{ad}' | '\u{2010}'..='\u{2011}' | '\u{fb00}'..='\u{fb06}');
+        if !normalised && !stored.contains(c) && !missing.contains(&c) {
+            missing.push(c);
+        }
+    }
+    missing
+}
+
+fn list_chars(chars: &[char]) -> String {
+    let shown: Vec<String> = chars.iter().take(6).map(|c| c.to_string()).collect();
+    format!("{}{}", shown.join(" "), if chars.len() > 6 { " …" } else { "" })
+}
+
+/// Changes the text of an existing run, or puts `old_text` back and reports which letters the
+/// run's font lacks. (Subset fonts usually contain only the letters already in the document.)
+pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, old_text: &str, new_text: &str) -> Result<(), String> {
+    apply_text_mutation(doc, page_index, object_index, new_text)?;
+    // Letters that were already in the run are fine even if this font can't be read back.
+    let missing: Vec<char> = missing_chars(doc, page_index, object_index, new_text).into_iter().filter(|c| !old_text.contains(*c)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    apply_text_mutation(doc, page_index, object_index, old_text)?;
+    Err(format!("this text's font has no {}", list_chars(&missing)))
+}
+
 /// Mutates an existing text object's content and regenerates page content stream.
 pub fn apply_text_mutation(doc: &PdfDocument, page_index: usize, object_index: usize, new_text: &str) -> Result<(), String> {
     let page = doc.load_page(page_index)?;
@@ -316,13 +380,33 @@ impl Drop for FontGuard<'_> {
     }
 }
 
-/// Inserts a new Helvetica text object into a page and regenerates the content stream.
+/// Rotation matrix (a, b, c, d) that makes new content appear upright on a page displayed with
+/// `rotation` quarter turns (its /Rotate entry, as on many scans).
+fn upright(rotation: i32) -> (f64, f64, f64, f64) {
+    match rotation.rem_euclid(4) {
+        1 => (0.0, 1.0, -1.0, 0.0),
+        2 => (-1.0, 0.0, 0.0, -1.0),
+        3 => (0.0, -1.0, 1.0, 0.0),
+        _ => (1.0, 0.0, 0.0, 1.0),
+    }
+}
+
+/// A font handle that can show every letter of `text`: built-in Helvetica for Western European
+/// text (nothing embedded), otherwise an installed Windows font.
+fn font_for(doc: &PdfDocument, text: &str) -> Result<FPDF_FONT, String> {
+    if crate::fonts::is_winansi(text) {
+        return doc.load_standard_font("Helvetica").ok_or_else(|| "Failed to load standard font".to_string());
+    }
+    let data = crate::fonts::find_covering(text)?;
+    doc.load_truetype_font(&data).ok_or_else(|| "Failed to embed the font for this text".to_string())
+}
+
+/// Inserts a new text run, upright on screen, and regenerates the content stream.
 pub fn insert_new_text_run(doc: &PdfDocument, page_index: usize, text: &str, page_x: f64, page_y: f64, font_size: f32) -> Result<usize, String> {
     let page = doc.load_page(page_index)?;
-    let font = doc.load_standard_font("Helvetica").ok_or_else(|| "Failed to load standard font".to_string())?;
     // The text object keeps its own reference to the font, so the handle can
     // be released as soon as the object exists.
-    let font = FontGuard { doc, font };
+    let font = FontGuard { doc, font: font_for(doc, text)? };
     let obj = doc
         .create_text_object(font.font, font_size)
         .ok_or_else(|| "Failed to create text object".to_string())?;
@@ -330,12 +414,21 @@ pub fn insert_new_text_run(doc: &PdfDocument, page_index: usize, text: &str, pag
         obj.destroy();
         return Err("Failed to set text on new object".to_string());
     }
-    obj.transform(1.0, 0.0, 0.0, 1.0, page_x, page_y);
+    let (a, b, c, d) = upright(page.rotation());
+    obj.transform(a, b, c, d, page_x, page_y);
     insert_owned(&page, obj)?;
-    commit(&page)
+    let index = commit(&page)?;
+    drop(page);
+    let missing = missing_chars(doc, page_index, index, text);
+    if !missing.is_empty() {
+        remove_page_object(doc, page_index, index)?;
+        return Err(format!("no available font has {}", list_chars(&missing)));
+    }
+    Ok(index)
 }
 
-/// Inserts an image (BGRA 32bpp) with size (width_pt, height_pt) at (page_x, page_y).
+/// Inserts an image (BGRA 32bpp) filling the box (width_pt, height_pt) at (page_x, page_y) in
+/// page space, upright on screen whatever the page's /Rotate.
 pub fn insert_image_object(
     doc: &PdfDocument,
     page_index: usize,
@@ -374,7 +467,10 @@ pub fn insert_image_object(
         img_obj.destroy();
         return Err("Failed to set image bitmap on object".to_string());
     }
-    img_obj.set_image_matrix(width_pt, 0.0, 0.0, height_pt, page_x, page_y);
+    // Turn the unit square about its centre, then stretch it over the box.
+    let (a, b, c, d) = upright(page.rotation());
+    let (e, f) = ((1.0 - a - c) / 2.0, (1.0 - b - d) / 2.0);
+    img_obj.set_image_matrix(a * width_pt, b * height_pt, c * width_pt, d * height_pt, page_x + e * width_pt, page_y + f * height_pt);
     insert_owned(&page, img_obj)?;
     commit(&page)
 }
@@ -429,8 +525,10 @@ fn rect_polyline(rect: RectF) -> [(f32, f32); 4] {
 /// Inserts an emerald (`#10B981`) checkmark stamp centered at (page_x, page_y).
 pub fn insert_stamp_checkmark(doc: &PdfDocument, page_index: usize, page_x: f64, page_y: f64, size_pt: f32) -> Result<usize, String> {
     let page = doc.load_page(page_index)?;
-    let (px, py, h) = (page_x as f32, page_y as f32, size_pt * 0.5);
-    let pts = [(px - h * 0.8, py - h * 0.2), (px - h * 0.2, py - h * 0.8), (px + h * 0.9, py + h * 0.8)];
+    let h = size_pt * 0.5;
+    let (a, b, c, d) = upright(page.rotation());
+    let pts = [(-0.8, -0.2), (-0.2, -0.8), (0.9, 0.8)]
+        .map(|(x, y): (f64, f64)| ((page_x + (a * x + c * y) * h as f64) as f32, (page_y + (b * x + d * y) * h as f64) as f32));
     add_path(doc, &page, &[&pts], false, PathStyle::Stroke { rgba: (0x10, 0xB9, 0x81, 0xFF), width: size_pt * 0.12 })?;
     commit(&page)
 }
@@ -515,11 +613,24 @@ fn redact_image(doc: &PdfDocument, page: &PdfPage, obj: &PdfPageObject, rect: &R
 /// - Path and other objects (shadings, form XObjects) intersecting `rect` are
 ///   removed entirely. Data inside a removed form XObject's stream may remain
 ///   in the file.
-/// - Annotations whose rect intersects `rect` are removed.
+/// - Annotations whose rect intersects `rect` are removed, along with their comment text. Values
+///   typed into form fields are erased too; if one can't be, nothing is reported as redacted and
+///   the caller must restore the document (`Err` can leave it partly changed).
 ///
 /// If `blackline` is true, an opaque black rectangle is drawn over `rect`.
-pub fn apply_redaction(doc: &PdfDocument, page_index: usize, rect: RectF, blackline: bool) -> Result<usize, String> {
+pub fn apply_redaction(doc: &PdfDocument, form: Option<&PdfFormEnv>, page_index: usize, rect: RectF, blackline: bool) -> Result<usize, String> {
     let page = doc.load_page(page_index)?;
+    if let Some(f) = form {
+        f.on_after_load_page(&page);
+    }
+    let result = redact_page(doc, form, &page, rect, blackline);
+    if let Some(f) = form {
+        f.on_before_close_page(&page);
+    }
+    result
+}
+
+fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rect: RectF, blackline: bool) -> Result<usize, String> {
     let rect = rect.normalized();
     let mut affected = 0;
 
@@ -528,7 +639,7 @@ pub fn apply_redaction(doc: &PdfDocument, page_index: usize, rect: RectF, blackl
         if !obj.get_bounds().is_some_and(|b| b.intersects(&rect)) {
             continue;
         }
-        if obj.get_type() == FPDF_PAGEOBJ_IMAGE && redact_image(doc, &page, &obj, &rect) {
+        if obj.get_type() == FPDF_PAGEOBJ_IMAGE && redact_image(doc, page, &obj, &rect) {
             affected += 1;
         } else if page.remove_object(&obj) {
             obj.destroy();
@@ -537,15 +648,22 @@ pub fn apply_redaction(doc: &PdfDocument, page_index: usize, rect: RectF, blackl
     }
 
     for i in (0..page.annot_count()).rev() {
-        if page.annot_rect(i).is_some_and(|r| r.intersects(&rect)) && page.remove_annot(i) {
+        if !page.annot_rect(i).is_some_and(|r| r.intersects(&rect)) {
+            continue;
+        }
+        if let Some(f) = form {
+            f.erase_field_value(page, i)?;
+        }
+        page.erase_annot_text(i);
+        if page.remove_annot(i) {
             affected += 1;
         }
     }
 
     if blackline {
-        add_path(doc, &page, &[&rect_polyline(rect)], true, PathStyle::Fill { rgba: (0, 0, 0, 0xFF) })?;
+        add_path(doc, page, &[&rect_polyline(rect)], true, PathStyle::Fill { rgba: (0, 0, 0, 0xFF) })?;
     }
-    commit(&page)?;
+    commit(page)?;
     Ok(affected)
 }
 
@@ -609,5 +727,18 @@ mod tests {
         // An entry larger than the whole budget is still kept.
         m.push(EditAction::DocumentSnapshot { before_bytes: vec![0; 8192], after_bytes: Vec::new(), active_page_before: 0, active_page_after: 0 });
         assert_eq!(m.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn budget_follows_entries_that_change_size() {
+        let mut m = UndoManager::new();
+        m.push(EditAction::DocumentSnapshot { before_bytes: vec![0; 10], after_bytes: vec![0; 10], active_page_before: 0, active_page_after: 0 });
+        let mut e = m.take_undo().unwrap();
+        if let EditAction::DocumentSnapshot { after_bytes, .. } = &mut e.action {
+            *after_bytes = vec![0; 5000];
+        }
+        m.finish_undo(e);
+        m.push(text_action(0)); // drops the redo entry again
+        assert_eq!(m.bytes, text_action(0).approx_bytes());
     }
 }
