@@ -176,7 +176,7 @@ pub fn run_on(app: &mut App, cmd: Cmd, page: usize) {
         return;
     }
     app.help = false;
-    if !matches!(cmd, Cmd::Copy | Cmd::Tool(_) | Cmd::Search) {
+    if !matches!(cmd, Cmd::Copy | Cmd::Tool(_)) {
         doc_ops::commit_editor(app);
     }
     match cmd {

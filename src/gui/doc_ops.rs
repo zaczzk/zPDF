@@ -4,7 +4,7 @@ use super::app::*;
 use super::win32::*;
 use super::disk::Stamp;
 use super::recovery::Orphan;
-use crate::editor::{self, EditAction};
+use crate::editor::{self, EditAction, TextEdit};
 use crate::pdfium::{PdfDocument, PdfFormEnv, RectF};
 use std::path::Path;
 use std::ptr;
@@ -79,6 +79,7 @@ fn open_source(app: &mut App, source: OpenSource, password: Option<&str>) -> boo
         Err(e) => {
             if matches!(source, OpenSource::Recovered { .. }) {
                 app.recovery.abandon();
+                close_prompt(app); // its password card is about a copy this window has let go of
             }
             let name = source.shown_path().map(|p| p.display().to_string()).unwrap_or_default();
             message_box(app.hwnd, "zPDF", &format!("Couldn't open \"{name}\".\n\n{e}"), MB_ICONERROR);
@@ -143,6 +144,7 @@ fn close_document(app: &mut App, keep_recovery: bool) {
     app.scroll_x = 0;
     app.scroll_y = 0;
     app.target_y = 0.0;
+    app.went_to = None;
     app.sidebar_scroll = 0;
     if !keep_recovery {
         app.recovery.clear();
@@ -168,13 +170,20 @@ pub fn close(app: &mut App) {
 // ---------------------------------------------------------------------------
 
 /// Tells Windows how to bring this window back after an update or restart closes it.
-fn restart_with(path: Option<&Path>) {
+pub fn restart_with(path: Option<&Path>) {
+    match path {
+        Some(p) => register_restart("--open", p.as_os_str()),
+        None => register_restart("", "".as_ref()),
+    }
+}
+
+fn register_restart(option: &str, value: &std::ffi::OsStr) {
     const NOT_AFTER_CRASH_OR_HANG: u32 = 3;
     const MAX_COMMAND_LINE: usize = 1024;
-    let mut args = Vec::new();
-    if let Some(p) = path {
-        args.push(b'"' as u16);
-        args.extend(wide_os(p.as_os_str()).into_iter().take_while(|&c| c != 0));
+    let mut args: Vec<u16> = Vec::new();
+    if !option.is_empty() {
+        args.extend(format!("{option} \"").encode_utf16());
+        args.extend(wide_os(value).into_iter().take_while(|&c| c != 0));
         args.push(b'"' as u16);
     }
     args.push(0);
@@ -184,20 +193,43 @@ fn restart_with(path: Option<&Path>) {
     unsafe { RegisterApplicationRestart(args.as_ptr(), NOT_AFTER_CRASH_OR_HANG) };
 }
 
-/// Runs every few seconds: keeps the recovery copy of unsaved work up to date while the user
-/// pauses.
+/// The document's bytes for a recovery copy. Text in the field being filled in right now isn't
+/// part of the document until the field is left, so it is entered into the copy instead of
+/// disturbing the person typing.
+fn recovery_bytes(app: &mut App) -> Result<Vec<u8>, String> {
+    let doc = app.doc.as_mut().ok_or("no document")?;
+    let bytes = doc.pdf.save_to_bytes()?;
+    let typing = doc.form_focus.and_then(|p| {
+        let (page, form) = doc.page_and_form(p)?;
+        form?.focused_text(page).map(|(field, text)| (p, field, text))
+    });
+    let Some((page, field, text)) = typing else { return Ok(bytes) };
+    let copy = app.pdfium.open_document_from_bytes(bytes, doc.password.as_deref())?;
+    let form = copy.init_form_env().ok_or("this form can't be filled in")?;
+    form.fill_field(&copy.load_page(page)?, field, &text);
+    copy.save_to_bytes()
+}
+
+/// Runs every few seconds: keeps the recovery copy of unsaved work up to date, preferably while
+/// the user pauses.
 pub fn recovery_tick(app: &mut App) {
     const PAUSE_MS: u32 = 1500;
-    let busy = !matches!(app.drag, Drag::None) || app.editor.is_some() || unsafe { IsWindowEnabled(app.hwnd) } == 0;
+    let busy = !matches!(app.drag, Drag::None) || unsafe { IsWindowEnabled(app.hwnd) } == 0;
     let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     let idle = unsafe { GetLastInputInfo(&mut last) == 0 || GetTickCount().wrapping_sub(last.dwTime) >= PAUSE_MS };
     let Some(doc) = &app.doc else { return };
-    if busy || !idle || !doc.is_dirty() || !app.recovery.due(doc.state()) {
+    if !doc.is_dirty() {
+        // Undone back to what is on disk: there is nothing left to recover.
+        app.recovery.clear_if_any();
+        return;
+    }
+    let (state, origin) = (doc.state(), doc.origin());
+    if busy || !(idle || app.recovery.overdue()) || !app.recovery.due(state) {
         return;
     }
     let start = Instant::now();
-    if let Ok(bytes) = doc.pdf.save_to_bytes() {
-        app.recovery.store(doc.state(), bytes, &doc.origin(), start.elapsed());
+    if let Ok(bytes) = recovery_bytes(app) {
+        app.recovery.store(state, bytes, &origin, start.elapsed());
     }
 }
 
@@ -208,10 +240,17 @@ pub fn prepare_for_shutdown(app: &mut App) -> bool {
     commit_gizmo(app);
     app.blur_form();
     let Some(doc) = &app.doc else { return true };
-    if !doc.is_dirty() || app.recovery.holds(doc.state()) {
+    if !doc.is_dirty() {
+        app.recovery.clear_if_any();
         return true;
     }
-    doc.pdf.save_to_bytes().is_ok_and(|b| app.recovery.store_now(doc.state(), &b, &doc.origin()).is_ok())
+    let saved = app.recovery.holds(doc.state())
+        || doc.pdf.save_to_bytes().is_ok_and(|b| app.recovery.store_now(doc.state(), &b, &doc.origin()).is_ok());
+    if saved {
+        // If Windows or an update starts zPDF again, each window goes straight back to its own work.
+        register_restart("--recover", app.recovery.id().as_ref());
+    }
+    saved
 }
 
 /// Brings back one recovered document in this window.
@@ -228,8 +267,12 @@ pub fn restore(app: &mut App, id: &str) {
 /// At startup: offers unsaved work that an earlier session left behind. Returns true if this
 /// window now shows some of it; further documents get windows of their own.
 pub fn offer_recovery(app: &mut App) -> bool {
+    // Several windows can start together; only one asks.
+    let Some(_asking) = app.recovery.ask_first() else { return false };
     let orphans = app.recovery.orphans();
-    let Some(first) = orphans.first() else { return false };
+    if orphans.is_empty() {
+        return false;
+    }
     let names: Vec<String> = orphans.iter().take(6).map(|o| format!("    {}", o.name())).collect();
     let more = if orphans.len() > 6 { format!("\n    and {} more", orphans.len() - 6) } else { String::new() };
     let msg = format!(
@@ -238,10 +281,13 @@ pub fn offer_recovery(app: &mut App) -> bool {
     );
     match message_box(app.hwnd, "Restore unsaved changes", &msg, MB_YESNOCANCEL | MB_ICONINFORMATION) {
         IDYES => {
-            for o in &orphans[1..] {
-                new_window(&["--recover".as_ref(), o.id.as_ref()]);
+            // Another window may have taken some of them while the question was on screen.
+            let left: Vec<String> = app.recovery.orphans().into_iter().map(|o| o.id).filter(|id| orphans.iter().any(|o| o.id == *id)).collect();
+            let Some((first, others)) = left.split_first() else { return false };
+            restore(app, first);
+            for id in others {
+                new_window(&["--recover".as_ref(), id.as_ref()]);
             }
-            restore(app, &first.id);
             app.doc.is_some() || app.prompt.is_some()
         }
         IDNO => {
@@ -450,8 +496,7 @@ fn record(app: &mut App, action: EditAction) {
 
 fn action_page(a: &EditAction) -> Option<usize> {
     match a {
-        EditAction::EditTextRun { page_index, .. }
-        | EditAction::InsertTextRun { page_index, .. }
+        EditAction::InsertTextRun { page_index, .. }
         | EditAction::InsertImage { page_index, .. }
         | EditAction::InsertStamp { page_index, .. }
         | EditAction::MoveObject { page_index, .. }
@@ -481,9 +526,6 @@ fn apply(app: &mut App, a: &mut EditAction, forward: bool) -> Result<(), String>
         EditAction::MoveObject { page_index, object_index, dx, dy } => {
             let s = if forward { 1.0 } else { -1.0 };
             editor::move_page_object(pdf, *page_index, *object_index, *dx * s, *dy * s)?;
-        }
-        EditAction::EditTextRun { page_index, object_index, old_text, new_text } => {
-            editor::apply_text_mutation(pdf, *page_index, *object_index, if forward { new_text } else { old_text })?;
         }
         EditAction::InsertTextRun { page_index, object_index, text, page_x, page_y, font_size } => {
             if forward {
@@ -654,7 +696,7 @@ pub fn delete_page(app: &mut App, page: usize) {
         return;
     }
     let after = page.min(count - 2);
-    if snapshot_edit(app, page, after, |pdf, _| if pdf.delete_page(page) { Ok(()) } else { Err("Couldn't delete the page".into()) }) {
+    if snapshot_edit(app, page, after, |pdf, _, _| if pdf.delete_page(page) { Ok(None) } else { Err("the page can't be deleted".into()) }) {
         app.structure_changed();
         app.go_to_page(after);
     }
@@ -700,7 +742,7 @@ fn insert_from(app: &mut App, path: &Path, at: usize, password: Option<&str>) ->
     commit_gizmo(app);
     let at = at.min(app.page_count());
     let pages: Vec<usize> = (0..source.page_count()).collect();
-    if snapshot_edit(app, app.current_page(), at, |pdf, _| pdf.import_pages(&source, &pages, at)) {
+    if snapshot_edit(app, app.current_page(), at, |pdf, _, _| pdf.import_pages(&source, &pages, at).map(|()| None)) {
         app.structure_changed();
         app.go_to_page(at);
         app.toast(format!("Inserted {} page{}", pages.len(), if pages.len() == 1 { "" } else { "s" }), ToastKind::Success);
@@ -751,9 +793,22 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The document as it was just before a `snapshot_edit`.
+struct Snapshot<'a> {
+    bytes: &'a [u8],
+    /// Opens bytes saved from the same document.
+    open: &'a dyn Fn(Vec<u8>) -> Result<PdfDocument, String>,
+}
+
 /// Runs an edit that the engine can't invert precisely, recording before/after document bytes.
+/// `f` edits the document in place, or returns the bytes of a new version to replace it.
 /// If the edit fails halfway, the document goes back to how it was.
-fn snapshot_edit(app: &mut App, page_before: usize, page_after: usize, f: impl FnOnce(&PdfDocument, Option<&PdfFormEnv>) -> Result<(), String>) -> bool {
+fn snapshot_edit(
+    app: &mut App,
+    page_before: usize,
+    page_after: usize,
+    f: impl FnOnce(&PdfDocument, Option<&PdfFormEnv>, &Snapshot) -> Result<Option<Vec<u8>>, String>,
+) -> bool {
     app.blur_form();
     app.sel_text = None;
     let Some(doc) = &mut app.doc else { return false };
@@ -765,10 +820,19 @@ fn snapshot_edit(app: &mut App, page_before: usize, page_after: usize, f: impl F
             return false;
         }
     };
-    match f(&doc.pdf, doc.form.as_ref()).and_then(|()| doc.pdf.save_to_bytes()) {
-        Ok(after) => {
+    let (pdfium, password) = (&app.pdfium, doc.password.as_deref());
+    let open = |b| pdfium.open_document_from_bytes(b, password);
+    let edited = f(&doc.pdf, doc.form.as_ref(), &Snapshot { bytes: &before, open: &open });
+    let result = match edited {
+        Ok(Some(bytes)) => replace_content(app, bytes.clone()).map(|()| bytes),
+        Ok(None) => doc.pdf.save_to_bytes().inspect(|_| {
             doc.sync_form();
             doc.form_unrecorded = false;
+        }),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(after) => {
             record(app, EditAction::DocumentSnapshot { before_bytes: before, after_bytes: after, active_page_before: page_before, active_page_after: page_after });
             true
         }
@@ -820,16 +884,23 @@ pub fn highlight_selection(app: &mut App) {
 
 pub fn redact(app: &mut App, page: usize, rect: RectF) {
     let blackline = !app.redact_clear;
-    let ok = snapshot_edit(app, page, page, |pdf, form| {
-        let removed = editor::apply_redaction(pdf, form, page, rect, blackline)?;
-        if removed == 0 && !blackline {
-            return Err("there is nothing to remove there".into());
-        }
-        Ok(())
+    let mut also_on = Vec::new();
+    let ok = snapshot_edit(app, page, page, |pdf, form, before| {
+        let r = editor::redact(pdf, form, before.bytes, before.open, page, rect, blackline)?;
+        also_on = r.also_on;
+        Ok(Some(r.bytes))
     });
-    if ok {
-        app.page_changed(page);
+    if !ok {
+        return;
+    }
+    // Fields on other pages can share a redacted value, so every page is drawn anew.
+    app.structure_changed();
+    if also_on.is_empty() {
         app.toast("Redacted. Permanent once you save.", ToastKind::Info);
+    } else {
+        let pages: Vec<String> = also_on.iter().take(5).map(|p| (p + 1).to_string()).collect();
+        let more = if also_on.len() > 5 { " and more" } else { "" };
+        app.toast(format!("Redacted here, but the same picture is also on page {}{more}. Redact it there too.", pages.join(", ")), ToastKind::Info);
     }
 }
 
@@ -847,6 +918,7 @@ pub fn copy_selection(app: &mut App) {
 // ---------------------------------------------------------------------------
 
 pub fn start_image(app: &mut App, w: u32, h: u32, pixels: Vec<u8>) {
+    commit_gizmo(app); // an image still being positioned stays where it is
     let page = app.current_page();
     let Some(l) = app.layouts.get(page) else { return };
     let (lw, lh) = (l.w_pt, l.h_pt);
@@ -972,7 +1044,12 @@ pub fn begin_text_edit(app: &mut App, x: i32, y: i32) {
     let hit = {
         let Some(page) = app.doc.as_mut().and_then(|d| d.page(page_idx)) else { return };
         editor::hit_test_text_object(page, px as f32, py as f32, 4.0).map(|(idx, text, bounds)| {
-            let size = page.get_object(idx).and_then(|o| o.get_font_size()).unwrap_or(12.0);
+            // The size on the page: many PDFs set the font at size 1 and scale it up.
+            let size = page.get_object(idx).and_then(|o| {
+                let scale = o.get_matrix().map_or(1.0, |m| m[2].hypot(m[3]));
+                Some(o.get_font_size()? * scale)
+            });
+            let size = size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(12.0);
             (idx, text, bounds, size)
         })
     };
@@ -1001,12 +1078,44 @@ pub fn begin_text_edit(app: &mut App, x: i32, y: i32) {
         let font = CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
         SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
         OLD_EDIT_PROC = SetWindowLongPtrW(h, GWLP_WNDPROC, editor_proc as *const () as isize);
+        app.editor = Some(TextEditor { hwnd: h, font, page: page_idx, object, original: text, at: (px, py), size, rect: er });
+        fit_editor(app);
         SendMessageW(h, EM_SETSEL, 0, -1);
         SetFocus(h);
-        app.editor = Some(TextEditor { hwnd: h, font, page: page_idx, object, original: text, at: (px, py), size, rect: er });
     }
     app.hover_text = None;
     app.invalidate();
+}
+
+/// Widens the in-place editor so that its text fits, up to the edge of the view.
+pub fn fit_editor(app: &mut App) {
+    let right = app.view_rect().right;
+    let Some(ed) = &mut app.editor else { return };
+    let text: Vec<u16> = window_text(ed.hwnd).encode_utf16().collect();
+    let mut size = SIZE::default();
+    unsafe {
+        let dc = GetDC(ed.hwnd);
+        let old = SelectObject(dc, ed.font);
+        GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+        SelectObject(dc, old);
+        ReleaseDC(ed.hwnd, dc);
+    }
+    // Room for the caret and the next letter.
+    let want = (ed.rect.left + size.cx + ed.rect.height()).min(right);
+    if want > ed.rect.right {
+        ed.rect.right = want;
+        let (mut from, mut to) = (0u32, 0u32);
+        unsafe {
+            MoveWindow(ed.hwnd, ed.rect.left, ed.rect.top, ed.rect.width(), ed.rect.height(), 1);
+            // It has already scrolled to show the last letter: bring the first ones back.
+            SendMessageW(ed.hwnd, EM_GETSEL, &mut from as *mut u32 as WPARAM, &mut to as *mut u32 as LPARAM);
+            for (a, b) in [(0, 0), (from, to)] {
+                SendMessageW(ed.hwnd, EM_SETSEL, a as WPARAM, b as LPARAM);
+                SendMessageW(ed.hwnd, EM_SCROLLCARET, 0, 0);
+            }
+        }
+        app.invalidate();
+    }
 }
 
 fn close_editor_window(ed: &TextEditor, hwnd: HWND) {
@@ -1029,20 +1138,30 @@ pub fn commit_editor(app: &mut App) {
     let Some(ed) = app.editor.take() else { return };
     let text = window_text(ed.hwnd);
     close_editor_window(&ed, app.hwnd);
-    let Some(doc) = &app.doc else { return };
-    let result = match ed.object {
-        Some(idx) if text != ed.original => editor::edit_text_run(&doc.pdf, ed.page, idx, &ed.original, &text)
-            .map(|_| Some(EditAction::EditTextRun { page_index: ed.page, object_index: idx, old_text: ed.original.clone(), new_text: text.clone() })),
-        None if !text.trim().is_empty() => editor::insert_new_text_run(&doc.pdf, ed.page, &text, ed.at.0, ed.at.1, ed.size)
-            .map(|idx| Some(EditAction::InsertTextRun { page_index: ed.page, object_index: idx, text: text.clone(), page_x: ed.at.0, page_y: ed.at.1, font_size: ed.size })),
-        _ => Ok(None),
-    };
-    match result {
-        Ok(Some(a)) => {
-            record(app, a);
-            app.page_changed(ed.page);
+    match ed.object {
+        Some(idx) if text != ed.original => {
+            let mut edit = TextEdit::KeptFont;
+            let ok = snapshot_edit(app, ed.page, ed.page, |pdf, _, _| {
+                edit = editor::edit_text_run(pdf, ed.page, idx, &ed.original, &text)?;
+                Ok(None)
+            });
+            if ok {
+                app.page_changed(ed.page);
+                if edit == TextEdit::SimilarFont {
+                    app.toast("The original font doesn't have all of these letters, so this text now uses a similar one", ToastKind::Info);
+                }
+            }
         }
-        Ok(None) => app.invalidate(),
-        Err(e) => app.toast(format!("Couldn't edit text: {e}"), ToastKind::Error),
+        None if !text.trim().is_empty() => {
+            let Some(doc) = &app.doc else { return };
+            match editor::insert_new_text_run(&doc.pdf, ed.page, &text, ed.at.0, ed.at.1, ed.size) {
+                Ok(idx) => {
+                    record(app, EditAction::InsertTextRun { page_index: ed.page, object_index: idx, text, page_x: ed.at.0, page_y: ed.at.1, font_size: ed.size });
+                    app.page_changed(ed.page);
+                }
+                Err(e) => app.toast(format!("Couldn't add text: {e}"), ToastKind::Error),
+            }
+        }
+        _ => app.invalidate(),
     }
 }

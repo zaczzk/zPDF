@@ -418,6 +418,8 @@ pub struct App {
     pub scroll_x: i32,
     pub scroll_y: i32,
     pub target_y: f64,
+    /// Page last gone to on purpose; see `current_page`.
+    pub went_to: Option<usize>,
     pub sidebar_scroll: i32,
     pub thumb_slots: Vec<RECT>,
     /// While set, painting uses stretched previews instead of rendering tiles synchronously.
@@ -500,6 +502,7 @@ impl App {
             scroll_x: 0,
             scroll_y: 0,
             target_y: 0.0,
+            went_to: None,
             sidebar_scroll: 0,
             thumb_slots: Vec::new(),
             interacting_until: None,

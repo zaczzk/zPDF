@@ -88,7 +88,7 @@ impl App {
         self.scroll_x = self.scroll_x.clamp(0, mx);
         self.scroll_y = self.scroll_y.clamp(0, my);
         self.target_y = self.target_y.clamp(0.0, my as f64);
-        let max_sb = (self.thumb_slots.last().map_or(0, |r| r.bottom + self.s(12)) - (self.height - self.status_h - self.toolbar_h)).max(0);
+        let max_sb = (self.thumb_slots.last().map_or(0, |r| r.bottom + self.s(28)) - (self.height - self.status_h - self.toolbar_h)).max(0);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0, max_sb);
         let rows = self.doc.as_ref().map_or(0, |d| d.outline.len()) as i32;
         let max_ol = (rows * self.s(30) + self.s(52) - (self.height - self.status_h - self.toolbar_h)).max(0);
@@ -120,8 +120,14 @@ impl App {
         first..last.max(first)
     }
 
-    /// The page occupying the upper third of the view: what the user is "on".
+    /// The page the user is "on": the one they last went to, until they scroll away from it.
+    /// Page commands, the page number and the highlighted thumbnail all go by this.
     pub fn current_page(&self) -> usize {
+        self.went_to.filter(|&p| p < self.layouts.len()).unwrap_or_else(|| self.page_in_view())
+    }
+
+    /// The page occupying the upper third of the view.
+    fn page_in_view(&self) -> usize {
         if self.layouts.is_empty() {
             return 0;
         }
@@ -162,11 +168,24 @@ impl App {
         if let Some(l) = self.layouts.get(idx) {
             let y = l.y - self.margin() / 2;
             self.scroll_to(self.scroll_x, y, true);
+            // The scroll takes a moment, and near the end of a document it can't get all the way.
+            self.went_to = Some(idx);
+            self.show_thumb(idx);
         }
+    }
+
+    /// Scrolls the sidebar just enough to show a page's thumbnail.
+    fn show_thumb(&mut self, idx: usize) {
+        let Some(slot) = self.thumb_slots.get(idx) else { return };
+        let (above, below) = (self.s(44), self.s(28)); // the sidebar's heading, the page number
+        let height = self.height - self.status_h - self.toolbar_h;
+        self.sidebar_scroll = self.sidebar_scroll.max(slot.bottom + below - height).min(slot.top - above);
+        self.clamp_scroll();
     }
 
     /// Smoothly (or instantly) scrolls the document.
     pub fn scroll_to(&mut self, x: i32, y: i32, smooth: bool) {
+        self.went_to = None;
         let (mx, my) = self.max_scroll();
         self.scroll_x = x.clamp(0, mx);
         self.target_y = (y as f64).clamp(0.0, my as f64);
@@ -216,6 +235,9 @@ impl App {
         self.scroll_y = (fy * self.content_h as f64).round() as i32 - (ay - v.top);
         self.clamp_scroll();
         self.target_y = self.scroll_y as f64;
+        if self.went_to.is_some_and(|p| !self.visible_pages().contains(&p)) {
+            self.went_to = None;
+        }
         self.interacting_until = Some(Instant::now() + Duration::from_millis(160));
         self.timer(TIMER_RENDER, 170);
         self.view_changed();

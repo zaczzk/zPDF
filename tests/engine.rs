@@ -8,10 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use zpdf::editor::{
-    add_highlight_annot, apply_redaction, apply_text_mutation, edit_text_run, hit_test_text_object, insert_image_object,
-    insert_new_text_run, remove_annot, EditAction, UndoManager, HIGHLIGHT_COLOR,
+    add_highlight_annot, edit_text_run, hit_test_text_object, insert_image_object,
+    insert_new_text_run, redact, remove_annot, EditAction, Redaction, TextEdit, UndoManager, HIGHLIGHT_COLOR,
 };
-use zpdf::pdfium::{PdfDocument, PdfPage, PdfiumLibrary, RectF, FPDF_PAGEOBJ_IMAGE, FPDF_FILLMODE_WINDING};
+use zpdf::pdfium::{PdfDocument, PdfFormEnv, PdfPage, PdfiumLibrary, RectF, FPDF_PAGEOBJ_IMAGE, FPDF_FILLMODE_WINDING};
 
 const TITLE: &str = "zPDF Document Editor";
 const SECOND: &str = "Second line of text";
@@ -104,7 +104,9 @@ fn engine_end_to_end() {
     undo_redo_saved_point(&lib);
     encrypted_snapshots_reopen(&lib);
     form_typing_and_clipboard(&lib);
+    redaction_leaves_nothing_readable(&lib);
     form_redaction_leaves_no_value(&lib);
+    text_edits_stay_visible(&lib);
     typed_text_is_never_garbled(&lib);
     new_content_is_upright_on_rotated_pages(&lib);
     moving_and_copying_pages(&lib);
@@ -172,7 +174,7 @@ fn open_save_in_place(lib: &PdfiumLibrary, dir: &Path) {
     assert!(text.contains(TITLE), "hit-test returned {:?}", text);
     assert!(bounds.contains(60.0, 725.0));
     drop(page);
-    apply_text_mutation(&doc, 0, obj_idx, "Mutated Title").expect("mutate");
+    edit_text_run(&doc, 0, obj_idx, &text, "Mutated Title").expect("mutate");
     assert!(page_has_text(&doc, 0, "Mutated Title"));
 
     // Save over the file the document was opened from, keep using the open
@@ -230,8 +232,7 @@ fn redaction_overwrites_image_data(lib: &PdfiumLibrary, dir: &Path) {
     assert!(before > image_bytes, "image data present before redaction ({} bytes)", before);
 
     let doc = lib.open_document(&path, None).expect("open");
-    let affected = apply_redaction(&doc, None, 0, image_rect(), true).expect("redact");
-    assert!(affected >= 1);
+    let (doc, _) = redact_and_reload(lib, &doc, None, 0, image_rect(), true);
     doc.save_to_file(&path).expect("save in place");
     drop(doc);
     let after = std::fs::metadata(&path).unwrap().len();
@@ -248,9 +249,8 @@ fn redaction_partial_image_text_and_annots(lib: &PdfiumLibrary, dir: &Path) {
     // and the second line.
     add_highlight_annot(&doc, 0, &[RectF { left: 54.0, top: 695.0, right: 180.0, bottom: 678.0 }], HIGHLIGHT_COLOR).expect("annot");
     let left_half = RectF { right: (IMG_X + IMG_PT / 2.0) as f32, ..image_rect() };
-    apply_redaction(&doc, None, 0, left_half, false).expect("redact image half");
-    let affected = apply_redaction(&doc, None, 0, RectF { left: 50.0, top: 700.0, right: 200.0, bottom: 675.0 }, true).expect("redact line");
-    assert!(affected >= 2, "text object and highlight annotation removed (got {})", affected);
+    let (doc, _) = redact_and_reload(lib, &doc, None, 0, left_half, false);
+    let (doc, _) = redact_and_reload(lib, &doc, None, 0, RectF { left: 50.0, top: 700.0, right: 200.0, bottom: 675.0 }, true);
 
     let path = dir.join("redact_partial.pdf");
     doc.save_to_file(&path).expect("save");
@@ -285,28 +285,25 @@ fn undo_redo_saved_point(lib: &PdfiumLibrary) {
 
     let mut undo = UndoManager::new();
     assert!(undo.is_at_saved_point());
-    apply_text_mutation(&doc, 0, obj, "Edited").expect("edit");
-    undo.push(EditAction::EditTextRun { page_index: 0, object_index: obj, old_text: old_text.clone(), new_text: "Edited".into() });
+    let before_bytes = doc.save_to_bytes().expect("save");
+    edit_text_run(&doc, 0, obj, &old_text, "Edited").expect("edit");
+    let after_bytes = doc.save_to_bytes().expect("save");
+    undo.push(EditAction::DocumentSnapshot { before_bytes, after_bytes, active_page_before: 0, active_page_after: 0 });
     assert!(!undo.is_at_saved_point());
     undo.mark_saved();
 
+    let open = |b: &Vec<u8>| lib.open_document_from_bytes(b.clone(), None).expect("reopen");
     match undo.undo() {
-        Some(EditAction::EditTextRun { page_index, object_index, old_text, .. }) => {
-            apply_text_mutation(&doc, *page_index, *object_index, old_text).expect("undo")
-        }
+        Some(EditAction::DocumentSnapshot { before_bytes, .. }) => assert!(page_has_text(&open(before_bytes), 0, TITLE)),
         other => panic!("unexpected undo action {:?}", other),
     }
-    assert!(page_has_text(&doc, 0, TITLE));
     assert!(!undo.is_at_saved_point(), "undo past the save is dirty");
     assert!(undo.can_redo());
 
     match undo.redo() {
-        Some(EditAction::EditTextRun { page_index, object_index, new_text, .. }) => {
-            apply_text_mutation(&doc, *page_index, *object_index, new_text).expect("redo")
-        }
+        Some(EditAction::DocumentSnapshot { after_bytes, .. }) => assert!(page_has_text(&open(after_bytes), 0, "Edited")),
         other => panic!("unexpected redo action {:?}", other),
     }
-    assert!(page_has_text(&doc, 0, "Edited"));
     assert!(undo.is_at_saved_point(), "redo back to the save is clean");
 }
 
@@ -387,6 +384,15 @@ fn form_typing_and_clipboard(lib: &PdfiumLibrary) {
     form.replace_selection(&page, "pasted");
     form.select_all(&page);
     assert_eq!(form.selected_text(&page), "pasted");
+    // The recovery copy includes what is still being typed.
+    let (field, text) = form.focused_text(&page).expect("text that isn't stored yet");
+    assert_eq!(text, "pasted");
+    let copy = lib.open_document_from_bytes(doc.save_to_bytes().expect("save"), None).expect("copy");
+    assert!(find(&readable(&copy.save_to_bytes().expect("save")), b"pasted").is_none());
+    let copy_form = copy.init_form_env().expect("form");
+    copy_form.fill_field(&copy.load_page(0).expect("page"), field, &text);
+    assert!(find(&readable(&copy.save_to_bytes().expect("save")), b"pasted").is_some());
+    assert_eq!(form.focused_text(&page).map(|t| t.1).as_deref(), Some("pasted"), "typing goes on undisturbed");
     form.replace_selection(&page, "");
     form.select_all(&page);
     assert_eq!(form.selected_text(&page), "", "cut empties the field");
@@ -394,14 +400,160 @@ fn form_typing_and_clipboard(lib: &PdfiumLibrary) {
     form.on_before_close_page(&page);
 }
 
+/// Redacts like the app does and returns the document that replaces the open one.
+fn redact_and_reload(lib: &PdfiumLibrary, doc: &PdfDocument, form: Option<&PdfFormEnv>, page: usize, area: RectF, blackline: bool) -> (PdfDocument, Redaction) {
+    let before = doc.save_to_bytes().expect("save");
+    let open = |b| lib.open_document_from_bytes(b, None);
+    let r = redact(doc, form, &before, &open, page, area, blackline).expect("redact");
+    (open(r.bytes.clone()).expect("reopen"), r)
+}
+
+/// Everything readable in a PDF: its bytes, its streams decompressed, and hex strings decoded.
+fn readable(bytes: &[u8]) -> Vec<u8> {
+    let mut all = bytes.to_vec();
+    let mut at = 0;
+    while let Some(i) = find(&bytes[at..], b"stream\r\n") {
+        let start = at + i + 8;
+        let end = start + find(&bytes[start..], b"endstream").expect("endstream");
+        all.extend(inflate(&bytes[start..end]));
+        at = end + 9;
+    }
+    // UTF-16 text reads like Latin-1 once the zero bytes are gone.
+    let narrow: Vec<u8> = all.iter().copied().filter(|&b| b != 0).collect();
+    let hex: Vec<u8> = {
+        let digits: Vec<u8> = all.iter().filter_map(|&b| (b as char).to_digit(16).map(|d| d as u8)).collect();
+        let pairs = |o: usize| digits[o.min(digits.len())..].chunks_exact(2).map(|p| p[0] << 4 | p[1]).filter(|&b| b != 0).collect::<Vec<u8>>();
+        [pairs(0), pairs(1)].concat()
+    };
+    [all, narrow, hex].concat()
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Just enough of zlib to read back what PDFium wrote. Returns what it could decode.
+fn inflate(data: &[u8]) -> Vec<u8> {
+    fn go(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        struct Bits<'a>(&'a [u8], usize);
+        impl Bits<'_> {
+            fn take(&mut self, n: usize) -> Option<usize> {
+                let mut v = 0;
+                for i in 0..n {
+                    v |= ((*self.0.get(self.1 / 8)? as usize >> (self.1 % 8)) & 1) << i;
+                    self.1 += 1;
+                }
+                Some(v)
+            }
+            fn symbol(&mut self, lengths: &[usize]) -> Option<usize> {
+                let (mut code, mut first) = (0, 0);
+                for len in 1..=15 {
+                    code |= self.take(1)?;
+                    let count = lengths.iter().filter(|&&l| l == len).count();
+                    if code < first + count {
+                        return lengths.iter().enumerate().filter(|(_, &l)| l == len).nth(code - first).map(|(i, _)| i);
+                    }
+                    first = (first + count) << 1;
+                    code <<= 1;
+                }
+                None
+            }
+        }
+        let mut b = Bits(data.get(2..)?, 0);
+        loop {
+            let last = b.take(1)? == 1;
+            let (lit, dist) = match b.take(2)? {
+                0 => {
+                    b.1 = b.1.div_ceil(8) * 8;
+                    let n = b.take(16)?;
+                    b.take(16)?;
+                    for _ in 0..n {
+                        out.push(b.take(8)? as u8);
+                    }
+                    if last { return Some(()) }
+                    continue;
+                }
+                1 => ((0..288).map(|i| match i { 0..=143 => 8, 144..=255 => 9, 256..=279 => 7, _ => 8 }).collect(), vec![5; 30]),
+                2 => {
+                    let (nl, nd, nc) = (b.take(5)? + 257, b.take(5)? + 1, b.take(4)? + 4);
+                    let mut cl = [0; 19];
+                    for &i in &[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15][..nc] {
+                        cl[i] = b.take(3)?;
+                    }
+                    let mut l: Vec<usize> = Vec::new();
+                    while l.len() < nl + nd {
+                        let (v, n) = match b.symbol(&cl)? {
+                            16 => (*l.last()?, 3 + b.take(2)?),
+                            17 => (0, 3 + b.take(3)?),
+                            18 => (0, 11 + b.take(7)?),
+                            v => (v, 1),
+                        };
+                        l.extend(std::iter::repeat_n(v, n));
+                    }
+                    (l[..nl].to_vec(), l[nl..nl + nd].to_vec())
+                }
+                _ => return None,
+            };
+            loop {
+                match b.symbol(&lit)? {
+                    256 => break,
+                    c @ 0..=255 => out.push(c as u8),
+                    s => {
+                        const LEN: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+                        const DIST: [usize; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+                        let n = *LEN.get(s - 257)? + b.take(if (265..285).contains(&s) { (s - 261) / 4 } else { 0 })?;
+                        let d = b.symbol(&dist)?;
+                        let back = *DIST.get(d)? + b.take(if d < 4 { 0 } else { d / 2 - 1 })?;
+                        for _ in 0..n {
+                            out.push(*out.get(out.len().checked_sub(back)?)?);
+                        }
+                    }
+                }
+            }
+            if last { return Some(()) }
+        }
+    }
+    let mut out = Vec::new();
+    let _ = go(data, &mut out);
+    out
+}
+
+/// Each fixture hides the word SECRET in another place a redaction has to reach: field values,
+/// appearances, signatures, thumbnails, hidden text, lists shared between pages.
+fn redaction_leaves_nothing_readable(lib: &PdfiumLibrary) {
+    let area = RectF { left: 140.0, right: 360.0, bottom: 610.0, top: 660.0 };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(fixture("redact")).expect("fixtures").map(|e| e.expect("entry").path()).collect();
+    files.sort();
+    assert!(files.len() > 20);
+    let mut leaks = Vec::new();
+    for path in &files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let doc = lib.open_document(path, None).expect("open");
+        assert!(find(&readable(&doc.save_to_bytes().expect("save")), b"SECRET").is_some(), "{name}: the check can see the secret");
+        let form = doc.init_form_env();
+        let (clean, result) = redact_and_reload(lib, &doc, form.as_ref(), 0, area, true);
+        assert_eq!(clean.page_count(), doc.page_count());
+        // A picture that another page visibly shows stays there, and the user is told.
+        let shown_elsewhere = name.ends_with("_twopages");
+        assert_eq!(result.also_on, if shown_elsewhere { vec![1] } else { vec![] }, "{name}");
+        let text = readable(&clean.save_to_bytes().expect("save"));
+        if !shown_elsewhere {
+            if let Some(at) = find(&text, b"SECRET") {
+                leaks.push(format!("{name}: ...{}", String::from_utf8_lossy(&text[at.saturating_sub(40)..(at + 20).min(text.len())])));
+            }
+        }
+        if name != "img_emptypage" && doc.page_count() > 1 {
+            assert!(page_text(&clean, 1).contains("hello"), "{name}: the other page is unchanged");
+        }
+        if !name.contains("form_") && page_text(&doc, 0).contains("hello") {
+            assert!(page_text(&clean, 0).contains("hello"), "{name}: the rest of the page is unchanged");
+        }
+    }
+    assert!(leaks.is_empty(), "still readable:\n{}", leaks.join("\n"));
+}
+
 /// The value of a redacted field must be gone from the file, wherever it was stored.
 fn form_redaction_leaves_no_value(lib: &PdfiumLibrary) {
-    // Uncompressed text strings are searched as Latin-1 and as UTF-16BE.
-    let contains = |bytes: &[u8], s: &str| {
-        let wide: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
-        let hex: String = s.bytes().map(|b| format!("{b:02X}")).collect();
-        [s.as_bytes(), &wide, hex.as_bytes()].iter().any(|n| bytes.windows(n.len()).any(|w| w == *n))
-    };
     let doc = lib.open_document(&fixture("form.pdf"), None).expect("open");
     let form = doc.init_form_env();
     let f = form.as_ref().expect("form");
@@ -415,17 +567,48 @@ fn form_redaction_leaves_no_value(lib: &PdfiumLibrary) {
         f.kill_focus();
         f.on_before_close_page(&page);
     }
-    let before = doc.save_to_bytes().expect("save");
+    let before = readable(&doc.save_to_bytes().expect("save"));
     let secrets = ["TYPEDSECRET", "SHAREDSECRET", "READONLYSECRET", "COMMENTSECRET"];
     for s in secrets {
-        assert!(contains(&before, s), "{s} is in the file to begin with");
+        assert!(find(&before, s.as_bytes()).is_some(), "{s} is in the file to begin with");
     }
     let area = RectF { left: 120.0, right: 410.0, bottom: 290.0, top: 700.0 };
-    apply_redaction(&doc, form.as_ref(), 0, area, true).expect("redact");
-    let after = doc.save_to_bytes().expect("save");
+    let (clean, _) = redact_and_reload(lib, &doc, form.as_ref(), 0, area, true);
+    let after = readable(&clean.save_to_bytes().expect("save"));
     for s in secrets {
-        assert!(!contains(&after, s), "{s} is still readable after redaction");
+        assert!(find(&after, s.as_bytes()).is_none(), "{s} is still readable after redaction");
     }
+}
+
+/// Dark pixels on a page: text the font can't draw leaves none.
+fn ink(doc: &PdfDocument, left: usize, right: usize) -> usize {
+    let (buf, w, _) = render(&doc.load_page(0).expect("page"));
+    buf.chunks_exact(4).enumerate().filter(|(i, p)| (left..right).contains(&(i % w as usize)) && p[1] < 128).count()
+}
+
+/// Letters missing from an embedded font must not end up invisible or as empty boxes.
+fn text_edits_stay_visible(lib: &PdfiumLibrary) {
+    let edit = |file: &str, new: &str| {
+        let doc = lib.open_document(&fixture(&format!("fonts/{file}.pdf")), None).expect("open");
+        let page = doc.load_page(0).expect("page");
+        let (index, old, _) = hit_test_text_object(&page, 60.0, 610.0, 4.0).expect("text");
+        drop(page);
+        let result = edit_text_run(&doc, 0, index, &old, new).unwrap_or_else(|e| panic!("{file} -> {new}: {e}"));
+        assert!(page_text(&doc, 0).contains(new), "{file} -> {new}: got {:?}", page_text(&doc, 0));
+        (doc, result)
+    };
+    assert_eq!(edit("subset", "olleH").1, TextEdit::KeptFont);
+    assert_eq!(edit("subset", "Hell o").1, TextEdit::KeptFont);
+    assert_eq!(edit("subset_box", "olleH").1, TextEdit::KeptFont);
+    for file in ["subset", "subset_box"] {
+        let (doc, result) = edit(file, "Zebra park");
+        assert_eq!(result, TextEdit::SimilarFont, "{file}");
+        assert!(ink(&doc, 50, 78) > 50 && ink(&doc, 150, 250) > 200, "{file}: the new letters are drawn");
+    }
+    // Words set apart by position only: the font has no space to type.
+    assert_eq!(edit("nospace", "Hello worl").1, TextEdit::SimilarFont);
+    // "fi" is a single shape here, so a lone f or i can't be shown with this font.
+    assert_eq!(edit("ligature", "ofice").1, TextEdit::SimilarFont);
 }
 
 /// Letters a font lacks are either shown with another font or refused, never silently replaced.
@@ -433,7 +616,7 @@ fn typed_text_is_never_garbled(lib: &PdfiumLibrary) {
     let doc = lib.create_empty_document().expect("doc");
     doc.new_page(0, 612.0, 792.0).expect("page");
     insert_new_text_run(&doc, 0, "Caf\u{e9} \u{20ac}5", 50.0, 700.0, 20.0).expect("western text");
-    match zpdf::fonts::find_covering("Za\u{17c}\u{f3}\u{142}\u{107} \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}") {
+    match zpdf::fonts::find_covering("Za\u{17c}\u{f3}\u{142}\u{107} \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}", zpdf::fonts::Style::default()) {
         Ok(_) => {
             let idx = insert_new_text_run(&doc, 0, "Za\u{17c}\u{f3}\u{142}\u{107} \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}", 50.0, 600.0, 20.0).expect("Polish and Russian");
             // Survives saving with the font cut down to the glyphs in use.
@@ -451,10 +634,10 @@ fn typed_text_is_never_garbled(lib: &PdfiumLibrary) {
             println!("[text] SKIPPED fallback font: {e}");
         }
     }
-    // A built-in font can't hold Cyrillic: the edit is refused and the text put back.
-    let err = edit_text_run(&doc, 0, 0, "Caf\u{e9} \u{20ac}5", "Caf\u{e9} \u{416}").expect_err("Helvetica has no Cyrillic");
-    assert!(err.contains('\u{416}'), "names the letter: {err}");
-    assert!(page_text(&doc, 0).contains("Caf\u{e9} \u{20ac}5"), "original text restored");
+    // No font is offered for scripts PDFium would write wrongly.
+    let err = edit_text_run(&doc, 0, 0, "Caf\u{e9} \u{20ac}5", "Caf\u{e9} \u{5d0}").expect_err("Hebrew");
+    assert!(err.contains('\u{5d0}'), "names the letter: {err}");
+    assert!(page_text(&doc, 0).contains("Caf\u{e9} \u{20ac}5"), "a refused edit changes nothing");
 }
 
 /// On a page with /Rotate, new content is placed so it reads normally on screen.

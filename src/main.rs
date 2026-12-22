@@ -150,17 +150,16 @@ fn main() {
         }
     };
 
-    let start = match args.first() {
-        Some(a) if a == "--recover" => match args.get(1).and_then(|id| id.to_str()) {
+    // The path is remembered (recent files, recovery), so it can't depend on the folder zPDF
+    // happened to be started from.
+    let absolute = |a: &OsString| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a));
+    let start = match (option, args.first(), args.get(1)) {
+        ("--recover", _, Some(id)) => match id.to_str() {
             Some(id) if gui::valid_recovery_id(id) => gui::Start::Recover(id.to_string()),
             _ => gui::Start::Welcome,
         },
-        Some(a) if !option.starts_with('-') => {
-            // The path is remembered (recent files, recovery), so it can't depend on the folder
-            // zPDF happened to be started from.
-            let path = PathBuf::from(a);
-            gui::Start::File(std::path::absolute(&path).unwrap_or(path))
-        }
+        ("--open", _, Some(path)) => gui::Start::FileOnly(absolute(path)),
+        (_, Some(path), _) if !option.starts_with('-') => gui::Start::File(absolute(path)),
         _ => gui::Start::Welcome,
     };
 

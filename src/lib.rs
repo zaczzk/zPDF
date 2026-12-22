@@ -6,4 +6,5 @@ pub mod editor;
 pub mod fonts;
 pub mod pdfium;
 pub mod ranges;
+pub mod scrub;
 pub mod wic_decoder;

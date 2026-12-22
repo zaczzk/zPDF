@@ -46,6 +46,8 @@ pub(crate) fn app_ptr() -> *mut App {
 pub enum Start {
     Welcome,
     File(PathBuf),
+    /// Like `File`, but without offering recovered work first (another window has done that).
+    FileOnly(PathBuf),
     /// Another window's crash left several documents; this one shows the recovery copy with this id.
     Recover(String),
 }
@@ -131,12 +133,13 @@ pub fn run(pdfium: Arc<crate::pdfium::PdfiumLibrary>, start: Start) -> Result<()
             Start::Welcome => {
                 doc_ops::offer_recovery(app);
             }
+            Start::FileOnly(path) => doc_ops::open_file(app, &path),
             Start::File(path) => {
                 // Restored work takes this window; the file that was asked for gets its own.
                 if doc_ops::offer_recovery(app) {
                     let restored = app.doc.as_ref().and_then(|d| d.path.clone());
                     if restored.as_deref() != Some(path.as_path()) {
-                        doc_ops::new_window(&[path.as_os_str()]);
+                        doc_ops::new_window(&["--open".as_ref(), path.as_os_str()]);
                     }
                 } else {
                     doc_ops::open_file(app, &path);

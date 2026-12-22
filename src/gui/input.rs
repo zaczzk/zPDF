@@ -97,6 +97,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_ENDSESSION => {
             if wparam == 0 {
                 ShutdownBlockReasonDestroy(hwnd);
+                doc_ops::restart_with(app.doc.as_ref().and_then(|d| d.path.clone()).as_deref());
             } else {
                 // The recovery copy stays, to be offered at the next start.
                 remember_window(app);
@@ -165,6 +166,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let id = wparam & 0xFFFF;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             match (id, code) {
+                (ID_EDITOR, EN_CHANGE) => doc_ops::fit_editor(app),
                 (ID_EDITOR, EN_KILLFOCUS) => doc_ops::commit_editor(app),
                 (ID_SEARCH, EN_CHANGE) => search::query_changed(app),
                 (ID_GOTO, EN_KILLFOCUS) => end_goto(app, true),

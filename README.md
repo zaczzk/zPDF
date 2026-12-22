@@ -28,12 +28,12 @@ Can't install programs on this PC? Take the portable zip: `zPDF-x64.zip` for mos
 ## What it does
 
 * **Opens PDFs quickly** and renders pages in tiles, only what's on screen, so zooming and scrolling stay responsive. A low-resolution preview appears instantly while sharp tiles fill in.
-* **Edits text in place**: click a text run with the Edit tool (`T`), or click empty space to add new text. If the run's font lacks a character you type, zPDF embeds a fitting Windows font. Text that needs right-to-left or joined shaping (Arabic, Hebrew, Hindi…) is refused rather than written wrongly.
+* **Edits text in place**: click a text run with the Edit tool (`T`), or click empty space to add new text. If the run's font lacks a character you type, zPDF sets that run in a similar Windows font and tells you. Text that needs right-to-left or joined shaping (Arabic, Hebrew, Hindi…) is refused rather than written wrongly.
 * **Fills forms**: click into AcroForm fields and type. Copy, paste, undo and multi-line fields work as you'd expect. While a field has focus, keys go to the field, never to tool shortcuts.
 * **Highlights** selected text as real, removable PDF highlight annotations.
 * **Stamps** vector checkmarks (`V`) and crosses (`X`).
 * **Inserts images**: from a file, the clipboard (`Ctrl+V`), or by dropping an image onto the window. Position and resize with the 8-handle gizmo (corners keep the aspect ratio; hold `Shift` to stretch).
-* **Redacts**: drag a box. Text objects and annotations touching it are deleted. Image pixels inside it are overwritten in the saved file, not just covered. Choose *Blackout* or *Erase* by right-clicking the Redact button. Filled-in form fields in the box lose their stored value too. Limitation: whole text runs are removed (PDFium can't split them), so check the result before sharing.
+* **Redacts**: drag a box. Text and annotations touching it are deleted, and image pixels inside it are overwritten in the saved file, not just covered. Form fields in the box lose their value everywhere it is stored, and hidden copies of the page (thumbnails, screen-reader text, editing data of other programs) go too. Choose *Blackout* or *Erase* by right-clicking the Redact button. Limitations: whole text runs are removed, so check the result before sharing. The document's title, properties, bookmarks and attached files aren't changed.
 * **Manages pages**: drag thumbnails to reorder, rotate, delete, insert blank pages or pages from another PDF, and save a range of pages (such as `1-3, 5`) as a new PDF. Right-click a page or thumbnail.
 * **Finds text**: `Ctrl+F` with live highlights; `Enter` / `Shift+Enter` / `F3` to step through. Long documents are searched in the background, nearest pages first.
 * **Follows links and bookmarks**: click internal links to jump (`Alt+←` goes back); web links ask before opening in your browser. The sidebar's *Outline* tab lists the document's bookmarks and highlights the section you're in.
@@ -122,6 +122,7 @@ Every pull request goes through the same pipeline as a release (`.github/workflo
 | :--- | :--- |
 | `src/pdfium.rs` | PDFium bindings: documents, pages, text, objects, annotations, forms |
 | `src/editor.rs` | Text edits, stamps, images, highlights, redaction, undo history |
+| `src/scrub.rs` | Removes hidden copies of redacted content from the saved file |
 | `src/fonts.rs` | Finds Windows fonts for text a PDF's own font can't show |
 | `src/wic_decoder.rs` | Image decoding (Windows Imaging Component) and clipboard |
 | `src/default_app.rs` | File-association registration |

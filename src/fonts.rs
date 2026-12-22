@@ -7,6 +7,41 @@ use std::path::PathBuf;
 /// a .ttc collection. Arial comes first because it matches Helvetica.
 const CANDIDATES: [&str; 7] = ["arial.ttf", "segoeui.ttf", "seguisym.ttf", "malgun.ttf", "Deng.ttf", "simhei.ttf", "calibri.ttf"];
 
+/// The look of a font, to choose a replacement that fits in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Style {
+    pub serif: bool,
+    pub mono: bool,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Style {
+    /// The built-in PDF font closest to this style.
+    pub fn standard_font(self) -> &'static str {
+        let names = if self.mono {
+            ["Courier", "Courier-Oblique", "Courier-Bold", "Courier-BoldOblique"]
+        } else if self.serif {
+            ["Times-Roman", "Times-Italic", "Times-Bold", "Times-BoldItalic"]
+        } else {
+            ["Helvetica", "Helvetica-Oblique", "Helvetica-Bold", "Helvetica-BoldOblique"]
+        };
+        names[self.bold as usize * 2 + self.italic as usize]
+    }
+
+    /// The Windows font file closest to this style.
+    fn font_file(self) -> &'static str {
+        let names = if self.mono {
+            ["cour.ttf", "couri.ttf", "courbd.ttf", "courbi.ttf"]
+        } else if self.serif {
+            ["times.ttf", "timesi.ttf", "timesbd.ttf", "timesbi.ttf"]
+        } else {
+            ["arial.ttf", "ariali.ttf", "arialbd.ttf", "arialbi.ttf"]
+        };
+        names[self.bold as usize * 2 + self.italic as usize]
+    }
+}
+
 /// Characters 0x80..=0x9F of Windows-1252, the encoding of the built-in PDF fonts.
 const WINANSI_HIGH: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
 
@@ -21,15 +56,15 @@ fn needs_shaping(c: char) -> bool {
     matches!(c, '\u{0590}'..='\u{08ff}' | '\u{0900}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}')
 }
 
-/// Bytes of the first installed candidate font that covers `text`.
-pub fn find_covering(text: &str) -> Result<Vec<u8>, String> {
+/// Bytes of the first installed font that covers `text`, preferring one in the given style.
+pub fn find_covering(text: &str, style: Style) -> Result<Vec<u8>, String> {
     if text.chars().any(needs_shaping) {
         return Err("typing in this script isn't supported yet".to_string());
     }
     let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let dir = PathBuf::from(windir).join("Fonts");
-    CANDIDATES
-        .iter()
+    std::iter::once(style.font_file())
+        .chain(CANDIDATES)
         .filter_map(|name| std::fs::read(dir.join(name)).ok())
         .find(|data| covers(data, text))
         .ok_or_else(|| "no installed font has all of these characters".to_string())
@@ -143,6 +178,14 @@ mod tests {
     }
 
     #[test]
+    fn replacement_fonts_keep_the_style() {
+        assert_eq!(Style::default().standard_font(), "Helvetica");
+        let s = Style { serif: true, bold: true, italic: true, mono: false };
+        assert_eq!((s.standard_font(), s.font_file()), ("Times-BoldItalic", "timesbi.ttf"));
+        assert_eq!(Style { mono: true, italic: true, ..Style::default() }.font_file(), "couri.ttf");
+    }
+
+    #[test]
     fn cmap_format_4() {
         // Segments: U+0041..0043 -> glyphs 5..7, then the mandatory 0xFFFF end segment.
         let sub = [4, 32, 0, 4, 4, 1, 0, 0x43, 0xFFFF, 0, 0x41, 0xFFFF, 5u16.wrapping_sub(0x41), 1, 0, 0];
@@ -173,7 +216,7 @@ mod tests {
     #[test]
     fn shaped_scripts_are_refused() {
         for s in ["שלום", "سلام", "नमस्ते", "ไทย"] {
-            assert!(find_covering(s).is_err(), "{s}");
+            assert!(find_covering(s, Style::default()).is_err(), "{s}");
         }
     }
 }

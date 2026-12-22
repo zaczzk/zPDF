@@ -4,21 +4,17 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 
+use crate::fonts::Style;
 use crate::pdfium::{
     PdfBitmap, PdfDocument, PdfFormEnv, PdfPage, PdfPageObject, RectF, FPDFBitmap_BGRA, FPDF_FILLMODE_NONE,
     FPDF_FILLMODE_WINDING, FPDF_FONT, FPDF_PAGEOBJ_IMAGE,
 };
+use crate::scrub::PdfFile;
 
 // --- Undo / Redo ---
 
 #[derive(Clone, Debug)]
 pub enum EditAction {
-    EditTextRun {
-        page_index: usize,
-        object_index: usize,
-        old_text: String,
-        new_text: String,
-    },
     InsertTextRun {
         page_index: usize,
         object_index: usize,
@@ -88,7 +84,6 @@ impl EditAction {
     fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
-                EditAction::EditTextRun { old_text, new_text, .. } => old_text.len() + new_text.len(),
                 EditAction::InsertTextRun { text, .. } => text.len(),
                 EditAction::InsertImage { bgra_pixels, .. } => bgra_pixels.len(),
                 EditAction::HighlightAnnot { rects, .. } => rects.len() * std::mem::size_of::<RectF>(),
@@ -334,30 +329,81 @@ fn list_chars(chars: &[char]) -> String {
     format!("{}{}", shown.join(" "), if chars.len() > 6 { " …" } else { "" })
 }
 
-/// Changes the text of an existing run, or puts `old_text` back and reports which letters the
-/// run's font lacks. (Subset fonts usually contain only the letters already in the document.)
-pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, old_text: &str, new_text: &str) -> Result<(), String> {
-    apply_text_mutation(doc, page_index, object_index, new_text)?;
-    // Letters that were already in the run are fine even if this font can't be read back.
-    let missing: Vec<char> = missing_chars(doc, page_index, object_index, new_text).into_iter().filter(|c| !old_text.contains(*c)).collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    apply_text_mutation(doc, page_index, object_index, old_text)?;
-    Err(format!("this text's font has no {}", list_chars(&missing)))
+/// How `edit_text_run` got the new text onto the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextEdit {
+    KeptFont,
+    /// The run's own font lacks a letter, so the run now uses a similar font.
+    SimilarFont,
 }
 
-/// Mutates an existing text object's content and regenerates page content stream.
-pub fn apply_text_mutation(doc: &PdfDocument, page_index: usize, object_index: usize, new_text: &str) -> Result<(), String> {
+/// Changes the text of an existing run. Most PDFs embed only the letters they use, so if the run's
+/// font can't show all of `new_text`, the run is set in a similar font instead.
+///
+/// The old text can't always be put back exactly (ligatures, hand-placed letters), so callers must
+/// keep a copy of the document to undo this, also when it returns an error.
+pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, old_text: &str, new_text: &str) -> Result<TextEdit, String> {
     let page = doc.load_page(page_index)?;
     let obj = page
         .get_object(object_index)
         .filter(|o| o.is_text())
         .ok_or_else(|| "Text object not found on page".to_string())?;
-    if !obj.set_text(new_text) {
-        return Err("Failed to set text on PDF text object".to_string());
+    let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !c.is_control()).count();
+    let missing = obj.font().map(|f| f.missing(new_text)).unwrap_or_default();
+    // Fonts made of drawings (Type 3) have no outlines to look at; then not even the letters
+    // already on the page are found, and the result is checked below instead.
+    let readable = visible(old_text) == 0 || obj.font().is_some_and(|f| visible(&f.missing(old_text).iter().collect::<String>()) < visible(&unique(old_text)));
+    let edit = if readable && !missing.is_empty() {
+        replace_run(doc, &page, object_index, obj, new_text).map_err(|e| format!("this text's font has no {}, and {e}", list_chars(&missing)))?;
+        TextEdit::SimilarFont
+    } else {
+        if !obj.set_text(new_text) {
+            return Err("this text can't be changed".to_string());
+        }
+        TextEdit::KeptFont
+    };
+    commit(&page)?;
+    drop(page);
+    let missing = missing_chars(doc, page_index, object_index, new_text);
+    if !missing.is_empty() {
+        return Err(format!("this text's font has no {}", list_chars(&missing)));
     }
-    commit(&page).map(|_| ())
+    Ok(edit)
+}
+
+/// `s` with each character once.
+fn unique(s: &str) -> String {
+    let mut out = String::new();
+    s.chars().for_each(|c| if !out.contains(c) { out.push(c) });
+    out
+}
+
+/// Puts `text` in place of a text run, with the same size, colour and position but another font.
+fn replace_run(doc: &PdfDocument, page: &PdfPage, object_index: usize, old: PdfPageObject, text: &str) -> Result<(), String> {
+    let style = old.font().map(|f| f.style()).unwrap_or_default();
+    let font = FontGuard { doc, font: font_for(doc, text, style)? };
+    let new = doc
+        .create_text_object(font.font, old.get_font_size().unwrap_or(12.0))
+        .ok_or_else(|| "Failed to create text object".to_string())?;
+    if !new.set_text(text) {
+        new.destroy();
+        return Err("Failed to set text on new object".to_string());
+    }
+    if let Some([a, b, c, d, e, f]) = old.get_matrix() {
+        new.transform(a as f64, b as f64, c as f64, d as f64, e as f64, f as f64);
+    }
+    if let Some((r, g, b, a)) = old.fill_color() {
+        new.set_fill_color(r, g, b, a);
+    }
+    if !page.insert_object_at(&new, object_index) {
+        new.destroy();
+        return Err("Failed to insert object into page".to_string());
+    }
+    if !page.remove_object(&old) {
+        return Err("Failed to remove the old text".to_string());
+    }
+    old.destroy();
+    Ok(())
 }
 
 /// Translates a page object by (dx, dy) PDF points and regenerates the content stream.
@@ -391,13 +437,13 @@ fn upright(rotation: i32) -> (f64, f64, f64, f64) {
     }
 }
 
-/// A font handle that can show every letter of `text`: built-in Helvetica for Western European
-/// text (nothing embedded), otherwise an installed Windows font.
-fn font_for(doc: &PdfDocument, text: &str) -> Result<FPDF_FONT, String> {
+/// A font handle that can show every letter of `text`: a built-in font for Western European text
+/// (nothing embedded), otherwise an installed Windows font.
+fn font_for(doc: &PdfDocument, text: &str, style: Style) -> Result<FPDF_FONT, String> {
     if crate::fonts::is_winansi(text) {
-        return doc.load_standard_font("Helvetica").ok_or_else(|| "Failed to load standard font".to_string());
+        return doc.load_standard_font(style.standard_font()).ok_or_else(|| "Failed to load standard font".to_string());
     }
-    let data = crate::fonts::find_covering(text)?;
+    let data = crate::fonts::find_covering(text, style)?;
     doc.load_truetype_font(&data).ok_or_else(|| "Failed to embed the font for this text".to_string())
 }
 
@@ -406,7 +452,7 @@ pub fn insert_new_text_run(doc: &PdfDocument, page_index: usize, text: &str, pag
     let page = doc.load_page(page_index)?;
     // The text object keeps its own reference to the font, so the handle can
     // be released as soon as the object exists.
-    let font = FontGuard { doc, font: font_for(doc, text)? };
+    let font = FontGuard { doc, font: font_for(doc, text, Style::default())? };
     let obj = doc
         .create_text_object(font.font, font_size)
         .ok_or_else(|| "Failed to create text object".to_string())?;
@@ -603,47 +649,109 @@ fn redact_image(doc: &PdfDocument, page: &PdfPage, obj: &PdfPageObject, rect: &R
     obj.set_image_bitmap(&mut [page.raw], bitmap.raw)
 }
 
-/// Redacts `rect` on a page. Returns the number of objects/annotations affected.
+/// A redacted document.
+pub struct Redaction {
+    /// The whole file, without the redacted content. The open document must be replaced by it:
+    /// in memory it still holds copies that PDFium can't reach.
+    pub bytes: Vec<u8>,
+    /// Pages that still show an image (or a group of objects) redacted here.
+    pub also_on: Vec<usize>,
+}
+
+/// Redacts `rect` on a page.
 ///
-/// - Image objects: the pixels inside `rect` are blacked out and the image
-///   stream is rewritten, so the original pixel data is not kept in the saved
-///   file. (A soft mask is dropped when the decoded image has no alpha.)
+/// - Image objects: the pixels inside `rect` are blacked out. (A soft mask is dropped when the
+///   decoded image has no alpha.)
 /// - Text objects intersecting `rect` are removed *entirely* — PDFium cannot
 ///   split a text run, so characters outside `rect` in the same run go too.
-/// - Path and other objects (shadings, form XObjects) intersecting `rect` are
-///   removed entirely. Data inside a removed form XObject's stream may remain
-///   in the file.
-/// - Annotations whose rect intersects `rect` are removed, along with their comment text. Values
-///   typed into form fields are erased too; if one can't be, nothing is reported as redacted and
-///   the caller must restore the document (`Err` can leave it partly changed).
+/// - Path and other objects (shadings, form XObjects) intersecting `rect` are removed entirely.
+/// - Annotations and form fields whose rect intersects `rect` are removed, along with their
+///   values and comments.
+/// - Copies the page view doesn't show go too; see `PdfFile::scrub_redacted`.
 ///
-/// If `blackline` is true, an opaque black rectangle is drawn over `rect`.
-pub fn apply_redaction(doc: &PdfDocument, form: Option<&PdfFormEnv>, page_index: usize, rect: RectF, blackline: bool) -> Result<usize, String> {
+/// `before` is the document as saved just now, and `open` opens such bytes. If `blackline` is
+/// true, an opaque black rectangle is drawn over `rect`. An error can leave `doc` partly changed,
+/// and the caller must go back to `before`.
+pub fn redact(
+    doc: &PdfDocument,
+    form: Option<&PdfFormEnv>,
+    before: &[u8],
+    open: &dyn Fn(Vec<u8>) -> Result<PdfDocument, String>,
+    page_index: usize,
+    rect: RectF,
+    blackline: bool,
+) -> Result<Redaction, String> {
     let page = doc.load_page(page_index)?;
     if let Some(f) = form {
         f.on_after_load_page(&page);
     }
-    let result = redact_page(doc, form, &page, rect, blackline);
+    let affected = redact_page(doc, form, &page, rect, blackline);
     if let Some(f) = form {
         f.on_before_close_page(&page);
     }
-    result
+    drop(page);
+    if affected? == 0 && !blackline {
+        return Err("there is nothing to remove there".to_string());
+    }
+
+    let file = PdfFile::parse(doc.save_to_bytes()?)?;
+    let removed = file.removed_xobjects(&PdfFile::parse(before.to_vec())?, page_index);
+    let listed_on = file.pages_using(&removed);
+    let clean = open(file.scrub_redacted(page_index))?;
+    // Pages often share one list of images. Writing a page anew leaves only what it draws.
+    for i in listed_on {
+        rewrite_page(&clean, i)?;
+    }
+    let mut file = PdfFile::parse(clean.save_to_bytes()?)?;
+    let also_on = file.pages_using(&removed);
+    if also_on.is_empty() && !file.present(&removed).is_empty() {
+        // Only an unused list mentions it now.
+        let clean = open(file.forget(&removed))?;
+        file = PdfFile::parse(clean.save_to_bytes()?)?;
+        if !file.present(&removed).is_empty() {
+            return Err("a hidden copy of this content can't be removed".to_string());
+        }
+    }
+    Ok(Redaction { bytes: file.into_bytes(), also_on })
+}
+
+/// Makes PDFium write a page's content again, with only the resources it uses.
+fn rewrite_page(doc: &PdfDocument, page_index: usize) -> Result<(), String> {
+    let page = doc.load_page(page_index)?;
+    if let Some(obj) = page.get_object(0) {
+        obj.transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0); // marks it as changed
+        return commit(&page).map(|_| ());
+    }
+    add_path(doc, &page, &[&[(0.0, 0.0), (1.0, 0.0)]], false, PathStyle::Fill { rgba: (0, 0, 0, 0) })?;
+    commit(&page)?;
+    drop(page);
+    remove_page_object(doc, page_index, 0)
 }
 
 fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rect: RectF, blackline: bool) -> Result<usize, String> {
     let rect = rect.normalized();
     let mut affected = 0;
+    let mut had_alternatives = false;
 
     for i in (0..page.count_objects()).rev() {
         let Some(obj) = page.get_object(i) else { continue };
         if !obj.get_bounds().is_some_and(|b| b.intersects(&rect)) {
             continue;
         }
+        had_alternatives |= obj.remove_text_alternatives();
         if obj.get_type() == FPDF_PAGEOBJ_IMAGE && redact_image(doc, page, &obj, &rect) {
             affected += 1;
         } else if page.remove_object(&obj) {
             obj.destroy();
             affected += 1;
+        } else {
+            return Err("something there can't be removed".to_string());
+        }
+    }
+    if had_alternatives {
+        // The hidden text can cover neighbours that stay on the page as well.
+        for obj in (0..page.count_objects()).filter_map(|i| page.get_object(i)) {
+            obj.remove_text_alternatives();
         }
     }
 
@@ -652,12 +760,10 @@ fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rec
             continue;
         }
         if let Some(f) = form {
-            f.erase_field_value(page, i)?;
+            f.clear_field(page, i);
         }
-        page.erase_annot_text(i);
-        if page.remove_annot(i) {
-            affected += 1;
-        }
+        page.redact_annot(i)?;
+        affected += 1;
     }
 
     if blackline {

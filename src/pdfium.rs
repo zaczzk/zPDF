@@ -328,6 +328,11 @@ pdfium_exports! {
     fn FPDFPage_CountObjects(FPDF_PAGE) -> c_int;
     fn FPDFPage_GetObject(FPDF_PAGE, c_int) -> FPDF_PAGEOBJECT;
     fn FPDFPage_InsertObject(FPDF_PAGE, FPDF_PAGEOBJECT);
+    fn FPDFPage_InsertObjectAtIndex(FPDF_PAGE, FPDF_PAGEOBJECT, usize) -> FPDF_BOOL;
+    fn FPDFPageObj_CountMarks(FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObj_GetMark(FPDF_PAGEOBJECT, c_ulong) -> *mut c_void;
+    fn FPDFPageObjMark_RemoveParam(FPDF_PAGEOBJECT, *mut c_void, *const c_char) -> FPDF_BOOL;
+    fn FPDFPageObj_GetFillColor(FPDF_PAGEOBJECT, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> FPDF_BOOL;
     fn FPDFPage_RemoveObject(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL;
     fn FPDFPageObj_Destroy(FPDF_PAGEOBJECT);
     fn FPDFPageObj_GetType(FPDF_PAGEOBJECT) -> c_int;
@@ -339,6 +344,14 @@ pdfium_exports! {
     fn FPDFPageObj_SetStrokeWidth(FPDF_PAGEOBJECT, f32) -> FPDF_BOOL;
     fn FPDFTextObj_GetText(FPDF_PAGEOBJECT, FPDF_TEXTPAGE, *mut u16, c_ulong) -> c_ulong;
     fn FPDFTextObj_GetFontSize(FPDF_PAGEOBJECT, *mut f32) -> FPDF_BOOL;
+    fn FPDFTextObj_GetFont(FPDF_PAGEOBJECT) -> FPDF_FONT;
+    fn FPDFFont_GetFlags(FPDF_FONT) -> c_int;
+    fn FPDFFont_GetWeight(FPDF_FONT) -> c_int;
+    fn FPDFFont_GetGlyphWidth(FPDF_FONT, c_uint, f32, *mut f32) -> FPDF_BOOL;
+    fn FPDFFont_GetGlyphPath(FPDF_FONT, c_uint, f32) -> *const c_void;
+    fn FPDFGlyphPath_CountGlyphSegments(*const c_void) -> c_int;
+    fn FPDFGlyphPath_GetGlyphPathSegment(*const c_void, c_int) -> *const c_void;
+    fn FPDFPathSegment_GetPoint(*const c_void, *mut f32, *mut f32) -> FPDF_BOOL;
     fn FPDFText_SetText(FPDF_PAGEOBJECT, *const u16) -> FPDF_BOOL;
     fn FPDFText_LoadStandardFont(FPDF_DOCUMENT, *const c_char) -> FPDF_FONT;
     fn FPDFText_LoadFont(FPDF_DOCUMENT, *const u8, u32, c_int, FPDF_BOOL) -> FPDF_FONT;
@@ -365,7 +378,6 @@ pdfium_exports! {
     fn FPDFAnnot_SetRect(FPDF_ANNOTATION, *const RectF) -> FPDF_BOOL;
     fn FPDFAnnot_GetRect(FPDF_ANNOTATION, *mut RectF) -> FPDF_BOOL;
     fn FPDFAnnot_GetSubtype(FPDF_ANNOTATION) -> c_int;
-    fn FPDFAnnot_HasKey(FPDF_ANNOTATION, *const c_char) -> FPDF_BOOL;
     fn FPDFAnnot_SetStringValue(FPDF_ANNOTATION, *const c_char, *const u16) -> FPDF_BOOL;
     fn FPDFAnnot_GetFormFieldType(FPDF_FORMHANDLE, FPDF_ANNOTATION) -> c_int;
     fn FPDFAnnot_GetFormFieldValue(FPDF_FORMHANDLE, FPDF_ANNOTATION, *mut u16, c_ulong) -> c_ulong;
@@ -386,6 +398,7 @@ pdfium_exports! {
     fn FORM_OnChar(FPDF_FORMHANDLE, FPDF_PAGE, c_int, c_int) -> FPDF_BOOL;
     fn FORM_ForceToKillFocus(FPDF_FORMHANDLE) -> FPDF_BOOL;
     fn FORM_SetFocusedAnnot(FPDF_FORMHANDLE, FPDF_ANNOTATION) -> FPDF_BOOL;
+    fn FORM_GetFocusedText(FPDF_FORMHANDLE, FPDF_PAGE, *mut c_void, c_ulong) -> c_ulong;
     fn FORM_GetSelectedText(FPDF_FORMHANDLE, FPDF_PAGE, *mut c_void, c_ulong) -> c_ulong;
     fn FORM_ReplaceSelection(FPDF_FORMHANDLE, FPDF_PAGE, *const u16);
     fn FORM_SelectAllText(FPDF_FORMHANDLE, FPDF_PAGE) -> FPDF_BOOL;
@@ -858,15 +871,55 @@ impl PdfFormEnv {
         unsafe { (self.api.FORM_ForceToKillFocus)(self.raw) != 0 }
     }
 
-    /// Text selected in the focused field.
-    pub fn selected_text(&self, page: &PdfPage) -> String {
-        let bytes = unsafe { (self.api.FORM_GetSelectedText)(self.raw, page.raw, ptr::null_mut(), 0) };
+    /// Reads UTF-16 text from a `FORM_Get…Text` function.
+    fn form_text(&self, page: &PdfPage, get: unsafe extern "C" fn(FPDF_FORMHANDLE, FPDF_PAGE, *mut c_void, c_ulong) -> c_ulong) -> String {
+        let bytes = unsafe { get(self.raw, page.raw, ptr::null_mut(), 0) };
         if bytes <= 2 {
             return String::new();
         }
         let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
-        unsafe { (self.api.FORM_GetSelectedText)(self.raw, page.raw, buf.as_mut_ptr() as *mut c_void, bytes) };
+        unsafe { get(self.raw, page.raw, buf.as_mut_ptr() as *mut c_void, bytes) };
         String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string()
+    }
+
+    /// Text selected in the focused field.
+    pub fn selected_text(&self, page: &PdfPage) -> String {
+        self.form_text(page, self.api.FORM_GetSelectedText)
+    }
+
+    /// The focused text field on `page` (as an annotation index) and what is in it now, if that
+    /// isn't stored in the document yet.
+    pub fn focused_text(&self, page: &PdfPage) -> Option<(usize, String)> {
+        let mut page_index: c_int = -1;
+        let mut annot: FPDF_ANNOTATION = ptr::null_mut();
+        unsafe { (self.api.FORM_GetFocusedAnnot)(self.raw, &mut page_index, &mut annot) };
+        if annot.is_null() {
+            return None;
+        }
+        let kind = unsafe { (self.api.FPDFAnnot_GetFormFieldType)(self.raw, annot) };
+        let index = unsafe { (self.api.FPDFPage_GetAnnotIndex)(page.raw, annot) };
+        let stored = self.field_value(annot);
+        unsafe { (self.api.FPDFPage_CloseAnnot)(annot) };
+        if index < 0 || !matches!(kind, FPDF_FORMFIELD_TEXTFIELD | FPDF_FORMFIELD_COMBOBOX) {
+            return None;
+        }
+        let text = self.form_text(page, self.api.FORM_GetFocusedText);
+        (text != stored).then_some((index as usize, text))
+    }
+
+    /// Replaces the content of the field behind annotation `index`, as if typed and left.
+    pub fn fill_field(&self, page: &PdfPage, index: usize, text: &str) {
+        self.on_after_load_page(page);
+        let annot = unsafe { (self.api.FPDFPage_GetAnnot)(page.raw, index as c_int) };
+        if !annot.is_null() {
+            if unsafe { (self.api.FORM_SetFocusedAnnot)(self.raw, annot) } != 0 {
+                self.select_all(page);
+                self.replace_selection(page, text);
+                self.kill_focus();
+            }
+            unsafe { (self.api.FPDFPage_CloseAnnot)(annot) };
+        }
+        self.on_before_close_page(page);
     }
 
     /// Replaces the selection in the focused field (or inserts at the caret).
@@ -895,23 +948,21 @@ impl PdfFormEnv {
         String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string()
     }
 
-    /// Erases what was typed into the form field behind annotation `index`. Removing the
-    /// annotation alone would leave the value readable in the document's field list. Fails if any
-    /// of it is still there afterwards, so a redaction never reports success on a leak.
-    pub fn erase_field_value(&self, page: &PdfPage, index: usize) -> Result<(), String> {
+    /// Empties the form field behind annotation `index` the way a person would, which also redraws
+    /// the other boxes showing the same field. Whatever this can't reach is left to `scrub`.
+    pub fn clear_field(&self, page: &PdfPage, index: usize) {
         let api = &self.api;
         let annot = unsafe { (api.FPDFPage_GetAnnot)(page.raw, index as c_int) };
         if annot.is_null() {
-            return Ok(());
+            return;
         }
-        let result = (|| unsafe {
-            if (api.FPDFAnnot_GetSubtype)(annot) != FPDF_ANNOT_WIDGET {
-                return Ok(());
-            }
+        unsafe {
             let kind = (api.FPDFAnnot_GetFormFieldType)(self.raw, annot);
-            // Clear it the way a person would, which also reaches a value stored on a parent field
-            // shared by several boxes. Read-only fields refuse focus, so lift that flag meanwhile.
-            if matches!(kind, FPDF_FORMFIELD_TEXTFIELD | FPDF_FORMFIELD_COMBOBOX) && !self.field_value(annot).is_empty() {
+            if (api.FPDFAnnot_GetSubtype)(annot) == FPDF_ANNOT_WIDGET
+                && matches!(kind, FPDF_FORMFIELD_TEXTFIELD | FPDF_FORMFIELD_COMBOBOX)
+                && !self.field_value(annot).is_empty()
+            {
+                // Read-only fields refuse focus, so lift that flag meanwhile.
                 let flags = (api.FPDFAnnot_GetFormFieldFlags)(self.raw, annot);
                 if flags & 1 != 0 {
                     (api.FPDFAnnot_SetFormFieldFlags)(self.raw, annot, flags & !1);
@@ -925,16 +976,8 @@ impl PdfFormEnv {
                     (api.FPDFAnnot_SetFormFieldFlags)(self.raw, annot, flags);
                 }
             }
-            blank_annot_keys(api, annot, &[c"V", c"DV", c"RV", c"TU"]);
-            // Check boxes and radio buttons report an export name such as "Off"; only typed or
-            // chosen text can carry private data.
-            if kind >= FPDF_FORMFIELD_COMBOBOX && !self.field_value(annot).is_empty() {
-                return Err("a form field here can't be erased safely, so nothing was redacted".to_string());
-            }
-            Ok(())
-        })();
-        unsafe { (api.FPDFPage_CloseAnnot)(annot) };
-        result
+            (api.FPDFPage_CloseAnnot)(annot);
+        }
     }
 
     /// True when a form field / annotation currently has keyboard focus.
@@ -947,15 +990,6 @@ impl PdfFormEnv {
         }
         unsafe { (self.api.FPDFPage_CloseAnnot)(annot) };
         ok != 0
-    }
-}
-
-/// Sets the given text entries of an annotation to an empty string where present.
-unsafe fn blank_annot_keys(api: &PdfiumApi, annot: FPDF_ANNOTATION, keys: &[&std::ffi::CStr]) {
-    for key in keys {
-        if (api.FPDFAnnot_HasKey)(annot, key.as_ptr()) != 0 {
-            (api.FPDFAnnot_SetStringValue)(annot, key.as_ptr(), [0u16].as_ptr());
-        }
     }
 }
 
@@ -1018,6 +1052,11 @@ impl PdfPage {
         true
     }
 
+    /// Like `insert_object`, but places it at `index` in the drawing order.
+    pub fn insert_object_at(&self, obj: &PdfPageObject, index: usize) -> bool {
+        unsafe { (self.api.FPDFPage_InsertObjectAtIndex)(self.raw, obj.raw, index) != 0 }
+    }
+
     /// Detaches `obj` from the page; the caller must then `destroy()` it.
     pub fn remove_object(&self, obj: &PdfPageObject) -> bool {
         unsafe { (self.api.FPDFPage_RemoveObject)(self.raw, obj.raw) != 0 }
@@ -1039,15 +1078,21 @@ impl PdfPage {
         (ok != 0).then_some(rect)
     }
 
-    /// Blanks the comment text of annotation `index`. A leftover pop-up or reply can keep a removed
-    /// annotation alive in the file, so its text has to go first.
-    pub fn erase_annot_text(&self, index: usize) {
+    /// Removes annotation `index` and marks it, so that `scrub` can empty it where something else
+    /// (the form's field list, a pop-up) keeps it in the file.
+    pub fn redact_annot(&self, index: usize) -> Result<(), String> {
         let annot = unsafe { (self.api.FPDFPage_GetAnnot)(self.raw, index as c_int) };
+        let mut marked = false;
         if !annot.is_null() {
             unsafe {
-                blank_annot_keys(&self.api, annot, &[c"Contents", c"RC", c"Subj"]);
+                marked = (self.api.FPDFAnnot_SetStringValue)(annot, crate::scrub::REMOVED_MARK.as_ptr(), [b'1' as u16, 0].as_ptr()) != 0;
                 (self.api.FPDFPage_CloseAnnot)(annot);
             }
+        }
+        if marked && self.remove_annot(index) {
+            Ok(())
+        } else {
+            Err("an annotation or form field there can't be removed".to_string())
         }
     }
 
@@ -1366,6 +1411,81 @@ impl PdfTextPage {
 
 // --- Page object ---
 
+/// The font of an existing text run.
+pub struct PdfFont<'a> {
+    raw: FPDF_FONT,
+    api: &'a PdfiumApi,
+}
+
+impl PdfFont<'_> {
+    pub fn style(&self) -> crate::fonts::Style {
+        let flags = unsafe { (self.api.FPDFFont_GetFlags)(self.raw) }; // PDF font descriptor flags
+        crate::fonts::Style {
+            mono: flags & 1 != 0,
+            serif: flags & 2 != 0,
+            italic: flags & 64 != 0,
+            bold: unsafe { (self.api.FPDFFont_GetWeight)(self.raw) } >= 600 || flags & (1 << 18) != 0,
+        }
+    }
+
+    /// Outline points of the glyph drawn for `c`.
+    fn outline(&self, c: char) -> Vec<(u32, u32)> {
+        unsafe {
+            let path = (self.api.FPDFFont_GetGlyphPath)(self.raw, c as c_uint, 100.0);
+            if path.is_null() {
+                return Vec::new();
+            }
+            (0..(self.api.FPDFGlyphPath_CountGlyphSegments)(path))
+                .map(|i| {
+                    let (mut x, mut y) = (0.0f32, 0.0f32);
+                    let segment = (self.api.FPDFGlyphPath_GetGlyphPathSegment)(path, i);
+                    if !segment.is_null() {
+                        (self.api.FPDFPathSegment_GetPoint)(segment, &mut x, &mut y);
+                    }
+                    (x.to_bits(), y.to_bits())
+                })
+                .collect()
+        }
+    }
+
+    /// What this font draws for characters it doesn't have: the shape of a private-use character,
+    /// and any shape that unrelated characters share. (Some fonts have the same shape for "a" and
+    /// "A", so case doesn't count as a difference.)
+    fn placeholder(&self) -> Vec<Vec<(u32, u32)>> {
+        const UNRELATED: usize = 3;
+        let mut shapes: Vec<(Vec<(u32, u32)>, Vec<char>)> = Vec::new();
+        for c in ('!'..='~').filter(|c| !c.is_ascii_uppercase()).chain("\u{a4}\u{a7}\u{b1}\u{b5}\u{b6}\u{bf}\u{d7}\u{de}\u{f0}".chars()) {
+            let outline = self.outline(c);
+            match shapes.iter_mut().find(|s| s.0 == outline) {
+                Some(s) => s.1.push(c),
+                None => shapes.push((outline, vec![c])),
+            }
+        }
+        let shared = shapes.into_iter().filter(|s| s.1.len() >= UNRELATED).map(|s| s.0);
+        std::iter::once(self.outline('\u{e5e5}')).chain(shared).collect()
+    }
+
+    /// The characters of `text` this font can't draw. Most PDFs embed only the letters they use;
+    /// for others, the font draws nothing or an empty box.
+    pub fn missing(&self, text: &str) -> Vec<char> {
+        let unknown = self.placeholder();
+        let mut missing = Vec::new();
+        for c in text.chars().filter(|c| !c.is_control()) {
+            let shown = if c.is_whitespace() {
+                let mut width = 0.0f32;
+                unsafe { (self.api.FPDFFont_GetGlyphWidth)(self.raw, c as c_uint, 100.0, &mut width) != 0 && width > 0.0 }
+            } else {
+                let outline = self.outline(c);
+                !outline.is_empty() && !unknown.contains(&outline)
+            };
+            if !shown && !missing.contains(&c) {
+                missing.push(c);
+            }
+        }
+        missing
+    }
+}
+
 /// A page object handle. Objects returned by `PdfPage::get_object` are owned by
 /// the page; objects from `PdfDocument::create_*` are owned by the caller until
 /// inserted (`PdfPage::insert_object`) or destroyed (`destroy`).
@@ -1415,6 +1535,35 @@ impl PdfPageObject {
         let mut size = 0.0f32;
         let ok = unsafe { (self.api.FPDFTextObj_GetFontSize)(self.raw, &mut size) };
         (ok != 0).then_some(size)
+    }
+
+    /// The font of a text object. It belongs to the document and must not be closed.
+    pub fn font(&self) -> Option<PdfFont<'_>> {
+        let raw = unsafe { (self.api.FPDFTextObj_GetFont)(self.raw) };
+        (!raw.is_null()).then_some(PdfFont { raw, api: &self.api })
+    }
+
+    pub fn fill_color(&self) -> Option<(u8, u8, u8, u8)> {
+        let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
+        let ok = unsafe { (self.api.FPDFPageObj_GetFillColor)(self.raw, &mut r, &mut g, &mut b, &mut a) };
+        (ok != 0).then_some((r as u8, g as u8, b as u8, a as u8))
+    }
+
+    /// Removes the hidden text that marked content offers to screen readers and for copying.
+    /// Returns whether there was any.
+    pub fn remove_text_alternatives(&self) -> bool {
+        let mut found = false;
+        unsafe {
+            for i in 0..(self.api.FPDFPageObj_CountMarks)(self.raw).max(0) {
+                let mark = (self.api.FPDFPageObj_GetMark)(self.raw, i as c_ulong);
+                if !mark.is_null() {
+                    for key in [c"ActualText", c"Alt", c"E"] {
+                        found |= (self.api.FPDFPageObjMark_RemoveParam)(self.raw, mark, key.as_ptr()) != 0;
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn set_text(&self, text: &str) -> bool {

@@ -20,6 +20,9 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 /// Shortest time between two copies; large documents wait longer (see `due`).
 const MIN_INTERVAL: Duration = Duration::from_secs(20);
 
+/// Unsaved work older than this is copied even if the user never pauses.
+const MAX_WAIT: Duration = Duration::from_secs(120);
+
 /// `%LOCALAPPDATA%\zPDF`, for recovery copies and the crash log.
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("zPDF"))
@@ -85,6 +88,8 @@ pub struct Recovery {
     dir: Option<PathBuf>,
     id: String,
     lock: Option<File>,
+    /// A copy may be on disk.
+    has_copy: bool,
     writer: Option<JoinHandle<io::Result<()>>>,
     /// State of the document in the newest copy, as given to `store`.
     stored: Option<(u64, u64)>,
@@ -101,7 +106,7 @@ impl Recovery {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Recovery { dir, id: format!("{t:x}-{}-{n}", std::process::id()), lock: None, writer: None, stored: None, last: Instant::now(), cost: Duration::ZERO }
+        Recovery { dir, id: format!("{t:x}-{}-{n}", std::process::id()), lock: None, has_copy: false, writer: None, stored: None, last: Instant::now(), cost: Duration::ZERO }
     }
 
     fn file(&self, ext: &str) -> Option<PathBuf> {
@@ -136,6 +141,7 @@ impl Recovery {
         }
         let (Some(pdf), Some(txt)) = (self.file("pdf"), self.file("txt")) else { return };
         let origin = origin.to_text();
+        self.has_copy = true;
         self.stored = Some(state);
         self.writer = std::thread::Builder::new().spawn(move || write_pair(&pdf, &txt, &bytes, &origin)).ok();
         if self.writer.is_none() {
@@ -148,6 +154,7 @@ impl Recovery {
         self.finish_write();
         self.ensure_lock()?;
         let (Some(pdf), Some(txt)) = (self.file("pdf"), self.file("txt")) else { return Err(io::ErrorKind::NotFound.into()) };
+        self.has_copy = true;
         write_pair(&pdf, &txt, bytes, &origin.to_text())?;
         self.stored = Some(state);
         Ok(())
@@ -178,6 +185,30 @@ impl Recovery {
             }
         }
         self.stored = None;
+        self.has_copy = false;
+    }
+
+    /// `clear`, for calling often.
+    pub fn clear_if_any(&mut self) {
+        if self.has_copy {
+            self.clear();
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// True when the last copy is so old that the next one shouldn't wait for a quiet moment.
+    pub fn overdue(&self) -> bool {
+        self.last.elapsed() >= MAX_WAIT.max(self.cost * 50)
+    }
+
+    /// Claims the right to ask about unsaved work until the returned file is dropped. None while
+    /// another window is asking.
+    pub fn ask_first(&self) -> Option<File> {
+        let path = self.dir.as_ref().filter(|d| d.is_dir())?.join("asking.lock");
+        OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path).ok()
     }
 
     /// Unsaved work from sessions that are no longer running, newest first.
@@ -212,6 +243,7 @@ impl Recovery {
         let dir = self.dir.clone().ok_or(io::ErrorKind::NotFound)?;
         let (Some(pdf), Some(txt)) = (self.file("pdf"), self.file("txt")) else { return Err(io::ErrorKind::NotFound.into()) };
         fs::rename(dir.join(format!("{id}.pdf")), &pdf)?;
+        self.has_copy = true;
         let _ = fs::rename(dir.join(format!("{id}.txt")), txt);
         let _ = fs::remove_file(dir.join(format!("{id}.lock"))); // only there after a power cut
         Ok(pdf)
@@ -305,6 +337,19 @@ mod tests {
         let left = b.orphans();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].origin, origin());
+    }
+
+    #[test]
+    fn only_one_window_asks() {
+        let dir = TempDir::new("ask");
+        let (mut a, b) = (dir.session(), dir.session());
+        assert!(a.ask_first().is_none(), "nothing to ask about without a folder");
+        a.store_now((1, 0), b"%PDF", &origin()).unwrap();
+        let asking = a.ask_first();
+        assert!(asking.is_some() && b.ask_first().is_none());
+        drop(asking);
+        assert!(b.ask_first().is_some());
+        assert!(b.orphans().is_empty());
     }
 
     #[test]

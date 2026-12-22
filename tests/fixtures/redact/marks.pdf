@@ -1,0 +1,42 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R  >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 13 0 R >> >> /Annots []  >>
+endobj
+4 0 obj
+<<  /Length 292 >>
+stream
+/Span << /ActualText (INLINEACT_SECRET) >> BDC BT /F1 12 Tf 160 630 Td (BODYSECRET) Tj ET EMC /Span /MC0 BDC BT /F1 12 Tf 200 630 Td (XSECRET) Tj ET EMC /Span << /ActualText (HALFSECRET) >> BDC BT /F1 12 Tf 160 640 Td (YSECRET) Tj 0 -200 Td (zz) Tj ET EMC BT /F1 12 Tf 50 750 Td (hello) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+13 0 obj
+<< /ActualText (PROPSECRET) >>
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000009 00000 n 
+0000000059 00000 n 
+0000000116 00000 n 
+0000000284 00000 n 
+0000000628 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000725 00000 n 
+trailer << /Size 14 /Root 1 0 R >>
+startxref
+772
+%%EOF
