@@ -77,6 +77,7 @@ pub const ERR_PASSWORD: &str = "password required or incorrect password";
 pub const FPDF_PAGEOBJ_TEXT: c_int = 1;
 pub const FPDF_PAGEOBJ_PATH: c_int = 2;
 pub const FPDF_PAGEOBJ_IMAGE: c_int = 3;
+pub const FPDF_PAGEOBJ_FORM: c_int = 5;
 
 pub const FPDF_FILLMODE_NONE: c_int = 0;
 pub const FPDF_FILLMODE_WINDING: c_int = 2;
@@ -355,6 +356,10 @@ pdfium_exports! {
     fn FPDFFont_GetGlyphPath(FPDF_FONT, c_uint, f32) -> *const c_void;
     fn FPDFGlyphPath_CountGlyphSegments(*const c_void) -> c_int;
     fn FPDFGlyphPath_GetGlyphPathSegment(*const c_void, c_int) -> *const c_void;
+    fn FPDFPageObj_GetStrokeColor(FPDF_PAGEOBJECT, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> FPDF_BOOL;
+    fn FPDFPageObj_GetStrokeWidth(FPDF_PAGEOBJECT, *mut f32) -> FPDF_BOOL;
+    fn FPDFPageObj_GetDashCount(FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPath_GetDrawMode(FPDF_PAGEOBJECT, *mut c_int, *mut FPDF_BOOL) -> FPDF_BOOL;
     fn FPDFPath_CountSegments(FPDF_PAGEOBJECT) -> c_int;
     fn FPDFPath_GetPathSegment(FPDF_PAGEOBJECT, c_int) -> *const c_void;
     fn FPDFPathSegment_GetType(*const c_void) -> c_int;
@@ -1509,6 +1514,14 @@ impl PdfFont<'_> {
     }
 }
 
+/// See `PdfPageObject::plain_box`. Colours are RGBA.
+pub struct PlainBox {
+    pub area: RectF,
+    pub fill: Option<(u8, u8, u8, u8)>,
+    pub stroke: Option<((u8, u8, u8, u8), f32)>,
+    pub dashed: bool,
+}
+
 /// A page object handle. Objects returned by `PdfPage::get_object` are owned by
 /// the page; objects from `PdfDocument::create_*` are owned by the caller until
 /// inserted (`PdfPage::insert_object`) or destroyed (`destroy`).
@@ -1572,15 +1585,17 @@ impl PdfPageObject {
         (ok != 0).then_some((r as u8, g as u8, b as u8, a as u8))
     }
 
-    /// True for a straight line or an upright rectangle: a border or background, not a drawing.
-    pub fn is_plain_box(&self) -> bool {
+    /// The corners of a straight line or an upright rectangle: a border, bar or background, not a
+    /// drawing. None for anything else.
+    pub fn plain_box(&self) -> Option<PlainBox> {
         const MOST_SEGMENTS: i32 = 6;
         if self.get_type() != FPDF_PAGEOBJ_PATH {
-            return false;
+            return None;
         }
         let count = unsafe { (self.api.FPDFPath_CountSegments)(self.raw) };
+        let [a, b, c, d, e, f] = self.get_matrix()?;
         if !(2..=MOST_SEGMENTS).contains(&count) {
-            return false;
+            return None;
         }
         let mut points = Vec::new();
         for i in 0..count {
@@ -1591,17 +1606,31 @@ impl PdfPageObject {
                     || (self.api.FPDFPathSegment_GetType)(segment) == FPDF_SEGMENT_BEZIERTO
                     || (self.api.FPDFPathSegment_GetPoint)(segment, &mut x, &mut y) == 0
                 {
-                    return false;
+                    return None;
                 }
             }
-            points.push((x, y));
+            points.push((a * x + c * y + e, b * x + d * y + f));
         }
         let distinct = |mut v: Vec<f32>| {
             v.sort_by(f32::total_cmp);
             v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
-            v.len()
+            (v.len() <= 2).then(|| (v[0], v[v.len() - 1]))
         };
-        distinct(points.iter().map(|p| p.0).collect()) <= 2 && distinct(points.iter().map(|p| p.1).collect()) <= 2
+        let (left, right) = distinct(points.iter().map(|p| p.0).collect())?;
+        let (bottom, top) = distinct(points.iter().map(|p| p.1).collect())?;
+        let (mut fill, mut stroke, mut width) = (0, 0, 0.0f32);
+        let (mut r, mut g, mut bl, mut al) = (0, 0, 0, 0);
+        unsafe {
+            (self.api.FPDFPath_GetDrawMode)(self.raw, &mut fill, &mut stroke);
+            (self.api.FPDFPageObj_GetStrokeWidth)(self.raw, &mut width);
+            (self.api.FPDFPageObj_GetStrokeColor)(self.raw, &mut r, &mut g, &mut bl, &mut al);
+        }
+        Some(PlainBox {
+            area: RectF { left, top, right, bottom },
+            fill: if fill != 0 { self.fill_color() } else { None },
+            stroke: (stroke != 0).then_some(((r as u8, g as u8, bl as u8, al as u8), width * (a * d - b * c).abs().sqrt())),
+            dashed: unsafe { (self.api.FPDFPageObj_GetDashCount)(self.raw) } > 0,
+        })
     }
 
     /// Fill, outline, invisible and so on, as in the PDF `Tr` operator.

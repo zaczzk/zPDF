@@ -846,10 +846,27 @@ fn snapshot_edit(
 // Content edits
 // ---------------------------------------------------------------------------
 
+/// Adds an object to a page with `add`, which returns its index. If the page can't take it, the
+/// document stays as it was.
+fn add_object(app: &mut App, page: usize, add: impl FnOnce(&PdfDocument) -> Result<usize, String>) -> Result<usize, String> {
+    let doc = app.doc.as_ref().ok_or("no document")?;
+    if !editor::has_groups(&doc.pdf.load_page(page)?) {
+        return add(&doc.pdf);
+    }
+    app.blur_form(); // what was typed into a form field must be in the copy
+    let doc = app.doc.as_ref().ok_or("no document")?;
+    let before = doc.pdf.save_to_bytes()?;
+    let added = editor::adds_safely(&doc.pdf, page, add);
+    if added.is_err() {
+        replace_content(app, before)?;
+        app.structure_changed();
+    }
+    added
+}
+
 pub fn place_stamp(app: &mut App, page: usize, x: f64, y: f64, check: bool) {
-    let Some(doc) = &app.doc else { return };
     let size = 28.0;
-    match stamp(&doc.pdf, page, check, x, y, size) {
+    match add_object(app, page, |pdf| stamp(pdf, page, check, x, y, size)) {
         Ok(idx) => {
             record(app, EditAction::InsertStamp { page_index: page, object_index: idx, checkmark: check, page_x: x, page_y: y, size_pt: size });
             app.page_changed(page);
@@ -957,8 +974,7 @@ pub fn paste_image(app: &mut App) {
 
 pub fn commit_gizmo(app: &mut App) {
     let Some(g) = app.gizmo.take() else { return };
-    let Some(doc) = &app.doc else { return };
-    match editor::insert_image_object(&doc.pdf, g.page, g.px_w, g.px_h, g.pixels.clone(), g.x, g.y, g.w, g.h) {
+    match add_object(app, g.page, |pdf| editor::insert_image_object(pdf, g.page, g.px_w, g.px_h, g.pixels.clone(), g.x, g.y, g.w, g.h)) {
         Ok(idx) => {
             record(app, EditAction::InsertImage {
                 page_index: g.page,
@@ -1024,10 +1040,30 @@ pub fn move_text(app: &mut App, page: usize, object: usize, dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
-    let moved = snapshot_edit(app, page, page, |pdf, _, _| editor::move_page_object(pdf, page, object, dx, dy).map(|()| None));
+    let mut disturbed = false;
+    let moved = snapshot_edit(app, page, page, |pdf, _, _| {
+        disturbed = editor::move_page_object(pdf, page, object, dx, dy)?;
+        Ok(None)
+    });
     if moved {
         app.page_changed(page);
+        if disturbed {
+            keep_disturbed(app);
+        }
     }
+}
+
+/// Asks about an edit that is on the page already but changed how the rest of it looks. Takes the
+/// edit back, and returns false, if the user doesn't want it.
+fn keep_disturbed(app: &mut App) -> bool {
+    app.invalidate();
+    unsafe { UpdateWindow(app.hwnd) }; // the question is about what can be seen behind it
+    let question = "This edit also changed how other parts of the page look, such as spacing or colours. zPDF can't edit this page without that.\n\nKeep the edit?";
+    let keep = message_box(app.hwnd, "zPDF", question, MB_YESNO | MB_ICONWARNING) == IDYES;
+    if !keep {
+        undo(app);
+    }
+    keep
 }
 
 /// Opens the in-place editor over the text run at (x, y), or a new run if there is none.
@@ -1135,21 +1171,23 @@ pub fn commit_editor(app: &mut App) {
     close_editor_window(&ed, app.hwnd);
     match ed.object {
         Some(idx) if text != ed.original => {
-            let mut edit = TextEdit::KeptFont;
+            let mut edit = TextEdit::default();
             let ok = snapshot_edit(app, ed.page, ed.page, |pdf, _, _| {
                 edit = editor::edit_text_run(pdf, ed.page, idx, &ed.original, &text)?;
                 Ok(None)
             });
             if ok {
                 app.page_changed(ed.page);
-                if edit == TextEdit::SimilarFont {
+                if edit.disturbed && !keep_disturbed(app) {
+                    return;
+                }
+                if edit.similar_font {
                     app.toast("The original font doesn't have all of these letters, so this text now uses a similar one", ToastKind::Info);
                 }
             }
         }
         None if !text.trim().is_empty() => {
-            let Some(doc) = &app.doc else { return };
-            match editor::insert_new_text_run(&doc.pdf, ed.page, &text, ed.at.0, ed.at.1, ed.size) {
+            match add_object(app, ed.page, |pdf| editor::insert_new_text_run(pdf, ed.page, &text, ed.at.0, ed.at.1, ed.size)) {
                 Ok(idx) => {
                     record(app, EditAction::InsertTextRun { page_index: ed.page, object_index: idx, text, page_x: ed.at.0, page_y: ed.at.1, font_size: ed.size });
                     app.page_changed(ed.page);

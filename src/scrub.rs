@@ -441,12 +441,13 @@ impl PdfFile {
         const LIMIT: usize = 256 << 20;
         let mut data = self.bytes.get(self.streams.get(&number)?.clone())?.to_vec();
         let d = self.object(number)?;
-        if self.items(d.get("DecodeParms")).iter().any(|v| matches!(self.resolve(v), Some(Value::Dict(d)) if d.has("Predictor"))) {
+        if self.items(d.get("DecodeParms")).iter().any(|v| matches!(self.resolve(v), Some(Value::Dict(d)) if d.has("Predictor") || d.has("EarlyChange"))) {
             return None;
         }
         for filter in self.items(d.get("Filter")) {
             data = match self.resolve(filter)? {
                 Value::Name(n) if n == b"FlateDecode" || n == b"Fl" => crate::inflate::inflate(&data, LIMIT)?,
+                Value::Name(n) if n == b"LZWDecode" || n == b"LZW" => lzw(&data, LIMIT)?,
                 Value::Name(n) if n == b"ASCIIHexDecode" || n == b"AHx" => ascii_hex(&data)?,
                 Value::Name(n) if n == b"ASCII85Decode" || n == b"A85" => ascii_85(&data)?,
                 _ => return None,
@@ -489,6 +490,7 @@ impl PdfFile {
             }
             node = self.sub_dict(d, "Parent");
         }
+        let page_resources = resources;
         let mut todo: Vec<Work> = Vec::new();
         if let Some(r) = resources {
             todo.push(Work::Content(self.names_in_all(self.items(dict.get("Contents"))), r));
@@ -503,9 +505,15 @@ impl PdfFile {
         while let Some(work) = todo.pop() {
             let (value, around) = match work {
                 Work::Content(names, resources) => {
-                    for kind in RESOURCE_KINDS {
-                        let Some(list) = self.sub_dict(resources, kind) else { continue };
+                    // PDFium looks in the page's list for what a form's own list doesn't have.
+                    let of_page = page_resources.filter(|r| !std::ptr::eq(*r, resources));
+                    for (list, kind, fallback) in RESOURCE_KINDS.iter().flat_map(|&k| [(self.sub_dict(resources, k), k, false), (of_page.and_then(|r| self.sub_dict(r, k)), k, true)]) {
+                        let Some(list) = list else { continue };
+                        let own = if fallback { self.sub_dict(resources, kind) } else { None };
                         for e in list.0.iter().filter(|e| names.as_ref().is_none_or(|n| n.contains(&e.key))) {
+                            if own.is_some_and(|own| own.0.iter().any(|o| o.key == e.key)) {
+                                continue;
+                            }
                             // Ordinary fonts hold letter shapes, not text.
                             if kind == "Font" && !matches!(self.resolve(&e.value), Some(Value::Dict(d)) if d.name("Subtype") == Some(b"Type3")) {
                                 continue;
@@ -550,7 +558,7 @@ impl PdfFile {
             }
             let own = self.sub_dict(d, "Resources");
             let is_type3 = d.name("Subtype") == Some(b"Type3");
-            let is_content = is_type3 || (d.has("BBox") && number.is_some_and(|n| self.streams.contains_key(&n)));
+            let is_content = is_type3 || number.is_some_and(|n| self.is_drawing(n, d));
             if let Some(n) = number {
                 let first = drawn.objects.insert(n);
                 let again = is_content && own.is_none() && around.is_some_and(|r| borrowed.insert((n, r)));
@@ -579,7 +587,7 @@ impl PdfFile {
         let of = |f: &PdfFile, pages: &[u32]| pages.get(index).map(|&p| f.draw(p)).unwrap_or_default();
         let (old, new) = (of(before, &before.pages()), of(self, &pages));
         let mut gone: BTreeSet<u32> = old.objects.difference(&new.objects).copied().filter(|n| self.objects.contains_key(n)).collect();
-        let pictures: BTreeSet<u32> = gone.iter().copied().filter(|&n| self.is_picture(n)).collect();
+        let pictures: BTreeSet<u32> = gone.iter().copied().filter(|&n| self.is_picture(n) || self.object(n).is_some_and(|d| d.name("Type") == Some(b"Metadata"))).collect();
         let mut used = new.entries;
         let mut also_on = Vec::new();
         for (i, &page) in pages.iter().enumerate() {
@@ -605,9 +613,13 @@ impl PdfFile {
         Leftovers { gone, entries, also_on }
     }
 
-    /// An image, or a group of drawing instructions.
+    /// A form or tiling pattern: a stream of drawing instructions.
+    fn is_drawing(&self, number: u32, d: &Dict) -> bool {
+        self.streams.contains_key(&number) && (d.has("BBox") || d.name("Subtype") == Some(b"Form"))
+    }
+
     fn is_picture(&self, number: u32) -> bool {
-        self.streams.contains_key(&number) && self.object(number).is_some_and(|d| d.has("BBox") || d.name("Subtype") == Some(b"Image"))
+        self.object(number).is_some_and(|d| self.is_drawing(number, d) || (self.streams.contains_key(&number) && d.name("Subtype") == Some(b"Image")))
     }
 
     /// Calls `f` for every dictionary in the file, however deep.
@@ -810,6 +822,59 @@ fn align(a: &Value, b: &Value, places: &mut HashMap<usize, Range<usize>>) -> Opt
     }
 }
 
+fn lzw(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    let mut out: Vec<u8> = Vec::new();
+    // Each code from 258 up is a stretch of the output.
+    let mut table: Vec<Range<usize>> = Vec::new();
+    let mut last: Option<Range<usize>> = None;
+    let (mut held, mut bits, mut width) = (0u32, 0, 9);
+    for &byte in data {
+        held = held << 8 | byte as u32;
+        bits += 8;
+        if bits < width {
+            continue;
+        }
+        bits -= width;
+        let code = (held >> bits) as usize & ((1 << width) - 1);
+        let start = out.len();
+        match code {
+            CLEAR => {
+                table.clear();
+                last = None;
+                width = 9;
+                continue;
+            }
+            END => return Some(out),
+            0..=255 => out.push(code as u8),
+            _ => {
+                // The newest code may be the one being defined: the last stretch and one more.
+                let from = table.get(code - 258).cloned().or_else(|| (code - 258 == table.len()).then(|| last.clone().map(|l| l.start..l.end + 1))?)?;
+                for i in from {
+                    out.push(*out.get(i)?);
+                }
+            }
+        }
+        if let Some(l) = last {
+            if table.len() < 4096 - 258 {
+                table.push(l.start..l.end + 1);
+            }
+        }
+        last = Some(start..out.len());
+        width = match table.len() + 258 + 1 {
+            0..=511 => 9,
+            512..=1023 => 10,
+            1024..=2047 => 11,
+            _ => 12,
+        };
+        if out.len() > limit {
+            return None;
+        }
+    }
+    None
+}
+
 fn ascii_hex(data: &[u8]) -> Option<Vec<u8>> {
     let end = data.iter().position(|&c| c == b'>').unwrap_or(data.len());
     let digits: Option<Vec<u8>> = data[..end].iter().filter(|c| !is_space(**c)).map(|&c| (c as char).to_digit(16).map(|d| d as u8)).collect();
@@ -862,6 +927,10 @@ mod tests {
 
     #[test]
     fn text_encodings() {
+        // The example in the PDF specification, and a code used while it is being defined.
+        assert_eq!(lzw(&[0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01], 99).as_deref(), Some(&[45, 45, 45, 45, 45, 65, 45, 45, 45, 66][..]));
+        assert_eq!(lzw(&[0xff; 20], 99), None);
+        assert_eq!(lzw(b"", 99), None);
         assert_eq!(ascii_hex(b"48 65 6C6c 7>zz").as_deref(), Some(&b"Hellp"[..]));
         assert_eq!(ascii_85(b"87cUR D]i,\"E bo7~>").as_deref(), Some(&b"Hello World"[..]));
         assert_eq!(ascii_85(b"\x7f"), None);

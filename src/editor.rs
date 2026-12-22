@@ -6,8 +6,8 @@ use std::ffi::c_void;
 
 use crate::fonts::Style;
 use crate::pdfium::{
-    PdfBitmap, PdfDocument, PdfFormEnv, PdfPage, PdfPageObject, RectF, FPDFBitmap_BGRA, FPDF_FILLMODE_NONE,
-    FPDF_FILLMODE_WINDING, FPDF_FONT, FPDF_PAGEOBJ_IMAGE,
+    PdfBitmap, PdfDocument, PdfFormEnv, PdfPage, PdfPageObject, PlainBox, RectF, FPDFBitmap_BGRA, FPDF_FILLMODE_NONE,
+    FPDF_FILLMODE_WINDING, FPDF_FONT, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE,
 };
 use crate::scrub::PdfFile;
 
@@ -323,11 +323,12 @@ fn list_chars(chars: &[char]) -> String {
 }
 
 /// How `edit_text_run` got the new text onto the page.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TextEdit {
-    KeptFont,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextEdit {
     /// The run's own font lacks a letter, so the run now uses a similar font.
-    SimilarFont,
+    pub similar_font: bool,
+    /// Other parts of the page look different now; see `Look`.
+    pub disturbed: bool,
 }
 
 /// Changes the text of an existing run. Most PDFs embed only the letters they use, so if the run's
@@ -342,7 +343,7 @@ pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, 
         .filter(|o| o.is_text())
         .ok_or_else(|| "Text object not found on page".to_string())?;
     let look = Look::of(&page)?;
-    let mut changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
+    let changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
     // The page may offer the old text to screen readers and for copying.
     if obj.remove_text_alternatives() {
         for other in (0..page.count_objects()).filter_map(|i| page.get_object(i)) {
@@ -354,30 +355,50 @@ pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, 
     // Fonts made of drawings (Type 3) have no outlines to look at; then not even the letters
     // already on the page are found, and the result is checked below instead.
     let readable = visible(old_text) == 0 || obj.font().is_some_and(|f| visible(&f.missing(old_text).iter().collect::<String>()) < visible(&unique(old_text)));
-    let edit = if readable && !missing.is_empty() {
+    let similar_font = if readable && !missing.is_empty() {
         replace_run(doc, &page, object_index, obj, new_text).map_err(|e| format!("this text's font has no {}, and {e}", list_chars(&missing)))?;
-        TextEdit::SimilarFont
+        true
     } else {
         if !obj.set_text(new_text) {
             return Err("this text can't be changed".to_string());
         }
-        TextEdit::KeptFont
+        false
     };
     commit(&page)?;
     drop(page);
-    check_look(doc, page_index, object_index, &look, &mut changed)?;
+    let disturbed = disturbs(doc, page_index, object_index, &look, changed)?;
     let missing = missing_chars(doc, page_index, object_index, new_text);
-    if !missing.is_empty() {
+    if !missing.is_empty() && disturbed {
+        return Err("this page uses features that zPDF can't edit".to_string());
+    } else if !missing.is_empty() {
         return Err(format!("this text's font has no {}", list_chars(&missing)));
     }
-    Ok(edit)
+    Ok(TextEdit { similar_font, disturbed })
 }
 
-/// An error if anything but the object at `object_index` looks different now.
-fn check_look(doc: &PdfDocument, page_index: usize, object_index: usize, look: &Look, changed: &mut Vec<RectF>) -> Result<(), String> {
+/// Whether anything but the object at `object_index` looks different now.
+fn disturbs(doc: &PdfDocument, page_index: usize, object_index: usize, look: &Look, mut changed: Vec<RectF>) -> Result<bool, String> {
     let page = doc.load_page(page_index)?;
     changed.extend(page.get_object(object_index).and_then(|o| o.get_bounds()));
-    if look.is_kept(&page, changed)? { Ok(()) } else { Err(UNSAFE_TO_REWRITE.to_string()) }
+    Ok(!look.is_kept(&page, &changed)?)
+}
+
+/// Whether adding something to a page needs `adds_safely`. In older PDFs, a group of objects can
+/// use the page's fonts and images without the page itself using them. PDFium takes them for
+/// unused, and drops them whenever it writes the page.
+pub fn has_groups(page: &PdfPage) -> bool {
+    (0..page.count_objects()).filter_map(|i| page.get_object(i)).any(|o| o.get_type() == FPDF_PAGEOBJ_FORM)
+}
+
+/// Runs `add`, which adds an object to a page and returns its index. An error if that spoils
+/// something else on the page; the caller must then go back to an earlier copy of the document.
+pub fn adds_safely(doc: &PdfDocument, page_index: usize, add: impl FnOnce(&PdfDocument) -> Result<usize, String>) -> Result<usize, String> {
+    let look = Look::of(&doc.load_page(page_index)?)?;
+    let index = add(doc)?;
+    if disturbs(doc, page_index, index, &look, Vec::new())? {
+        return Err("part of this page would disappear".to_string());
+    }
+    Ok(index)
 }
 
 /// `s` with each character once.
@@ -420,15 +441,16 @@ fn replace_run(doc: &PdfDocument, page: &PdfPage, object_index: usize, old: PdfP
 
 /// Translates a page object by (dx, dy) PDF points and regenerates the content stream. As with
 /// `edit_text_run`, callers must keep a copy of the document to undo this.
-pub fn move_page_object(doc: &PdfDocument, page_index: usize, object_index: usize, dx: f64, dy: f64) -> Result<(), String> {
+/// Returns whether other parts of the page look different now.
+pub fn move_page_object(doc: &PdfDocument, page_index: usize, object_index: usize, dx: f64, dy: f64) -> Result<bool, String> {
     let page = doc.load_page(page_index)?;
     let obj = page.get_object(object_index).ok_or_else(|| "Object not found on page".to_string())?;
     let look = Look::of(&page)?;
-    let mut changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
+    let changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
     obj.transform(1.0, 0.0, 0.0, 1.0, dx, dy);
     commit(&page)?;
     drop(page);
-    check_look(doc, page_index, object_index, &look, &mut changed)
+    disturbs(doc, page_index, object_index, &look, changed)
 }
 
 /// Closes a standard font handle when dropped.
@@ -548,6 +570,11 @@ enum PathStyle {
 /// Builds a path from polylines (each starts with a move-to) and inserts it.
 /// `closed` closes the last subpath.
 fn add_path(doc: &PdfDocument, page: &PdfPage, polylines: &[&[(f32, f32)]], closed: bool, style: PathStyle) -> Result<(), String> {
+    insert_owned(page, new_path(doc, polylines, closed, style)?)
+}
+
+/// The path of `add_path`, not yet on a page.
+fn new_path(doc: &PdfDocument, polylines: &[&[(f32, f32)]], closed: bool, style: PathStyle) -> Result<PdfPageObject, String> {
     let start = polylines.first().and_then(|p| p.first()).ok_or_else(|| "Empty path".to_string())?;
     let path = doc.create_path(start.0, start.1).ok_or_else(|| "Failed to create path object".to_string())?;
     for (n, line) in polylines.iter().enumerate() {
@@ -577,7 +604,7 @@ fn add_path(doc: &PdfDocument, page: &PdfPage, polylines: &[&[(f32, f32)]], clos
             path.set_fill_color(r, g, b, a);
         }
     }
-    insert_owned(page, path)
+    Ok(path)
 }
 
 fn rect_polyline(rect: RectF) -> [(f32, f32); 4] {
@@ -678,7 +705,8 @@ pub struct Redaction {
 }
 
 /// How a page's own content looks, to notice when PDFium can't write it back faithfully. (It
-/// loses some rarer features: inline images, gradients, patterns, masks, text used as a clip.)
+/// loses some features: word spacing, CMYK colours, inline images, gradients, patterns, masks,
+/// text used as a clip.)
 struct Look {
     px: Vec<u8>,
     w: i32,
@@ -696,16 +724,29 @@ impl Look {
         Ok(Look { px, w, h })
     }
 
-    /// True if `page` looks the same as before, apart from the areas in `changed`.
+    /// Whether a colour close to pixel `i` of `other` is found at that place or right next to it.
+    fn has_near(&self, other: &Look, i: usize) -> bool {
+        const VISIBLE: u8 = 10;
+        let pixel = |look: &Look, x: i32, y: i32| {
+            let k = (y * look.w + x) as usize * 4;
+            [look.px[k], look.px[k + 1], look.px[k + 2]]
+        };
+        let (x, y) = (i as i32 % self.w, i as i32 / self.w);
+        let wanted = pixel(other, x, y);
+        let close = |x: i32, y: i32| pixel(self, x, y).iter().zip(&wanted).all(|(a, b)| a.abs_diff(*b) <= VISIBLE);
+        close(x, y) || ((y - 1).max(0)..(y + 2).min(self.h)).any(|y| ((x - 1).max(0)..(x + 2).min(self.w)).any(|x| close(x, y)))
+    }
+
+    /// True if `page` looks the same as before, apart from the areas in `changed`. Edges may be
+    /// one pixel off, since rewritten coordinates are rounded.
     fn is_kept(&self, page: &PdfPage, changed: &[RectF]) -> Result<bool, String> {
-        const VISIBLE: u8 = 24;
         const ENOUGH: usize = 8;
         const MARGIN: i32 = 3;
         let now = Look::of(page)?;
         if (now.w, now.h) != (self.w, self.h) {
             return Ok(false);
         }
-        let mut same: Vec<bool> = self.px.chunks_exact(4).zip(now.px.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= VISIBLE)).collect();
+        let mut same: Vec<bool> = (0..self.px.len() / 4).map(|i| self.has_near(&now, i) && now.has_near(self, i)).collect();
         for r in changed {
             let Some((x0, y0, x1, y1)) = device_box(page, r, self.w, self.h, 0) else { continue };
             for y in (y0 - MARGIN).max(0)..(y1 + MARGIN).min(self.h) {
@@ -726,15 +767,12 @@ fn device_box(page: &PdfPage, rect: &RectF, w: i32, h: i32, rotate: i32) -> Opti
     Some((ax.min(bx), ay.min(by), ax.max(bx) + 1, ay.max(by) + 1))
 }
 
-const UNSAFE_TO_REWRITE: &str = "this page uses features that would look different afterwards";
-
 /// Redacts `rect` on a page.
 ///
 /// - Image objects: the pixels inside `rect` are blacked out.
 /// - Text objects intersecting `rect` are removed *entirely* — PDFium cannot
 ///   split a text run, so characters outside `rect` in the same run go too.
-/// - Other objects intersecting `rect` are removed entirely, except for lines and boxes that
-///   reach beyond it, such as table borders and backgrounds.
+/// - Lines and boxes keep what is outside `rect`. Other objects intersecting it are removed.
 /// - If that changes how the page looks outside `rect`, it becomes a picture instead, with `rect`
 ///   blacked out (or whited out) and nothing behind it.
 /// - Annotations and form fields whose rect intersects `rect` are removed, along with their
@@ -856,6 +894,61 @@ fn flatten(doc: &PdfDocument, source: &PdfDocument, page_index: usize, rect: Rec
     commit(&page).map(|_| ())
 }
 
+/// Whether a line or box goes in at one side of `rect` and out at the other, or surrounds it.
+/// Then it says nothing about what is inside.
+fn passes_through(bounds: &RectF, rect: &RectF) -> bool {
+    const LINE: f32 = 3.0;
+    let within = |v: f32, low: f32, high: f32| v > low && v < high;
+    let ends_x = within(bounds.left, rect.left, rect.right) || within(bounds.right, rect.left, rect.right);
+    let ends_y = within(bounds.bottom, rect.bottom, rect.top) || within(bounds.top, rect.bottom, rect.top);
+    let spans_x = bounds.left <= rect.left && bounds.right >= rect.right;
+    let spans_y = bounds.bottom <= rect.bottom && bounds.top >= rect.top;
+    let (wide, tall) = (bounds.right - bounds.left, bounds.top - bounds.bottom);
+    (!ends_x && !ends_y) || (spans_x && tall <= LINE) || (spans_y && wide <= LINE)
+}
+
+/// What is left of a line or box outside `rect`, as filled areas by colour (topmost first).
+/// Nothing for a dashed one: the page check notices, and makes the page a picture.
+fn outside(b: &PlainBox, rect: &RectF) -> Vec<((u8, u8, u8, u8), Vec<RectF>)> {
+    let a = b.area;
+    let mut parts = Vec::new();
+    if let (Some((color, width)), false) = (b.stroke, b.dashed) {
+        let h = width.max(0.1) / 2.0;
+        let bar = |left: f32, right: f32, bottom: f32, top: f32| RectF { left, top, right, bottom };
+        let edges = if a.top - a.bottom < 0.01 {
+            vec![bar(a.left, a.right, a.bottom - h, a.top + h)]
+        } else if a.right - a.left < 0.01 {
+            vec![bar(a.left - h, a.right + h, a.bottom, a.top)]
+        } else {
+            vec![
+                bar(a.left - h, a.right + h, a.top - h, a.top + h),
+                bar(a.left - h, a.right + h, a.bottom - h, a.bottom + h),
+                bar(a.left - h, a.left + h, a.bottom + h, a.top - h),
+                bar(a.right - h, a.right + h, a.bottom + h, a.top - h),
+            ]
+        };
+        parts.push((color, edges));
+    }
+    if let Some(color) = b.fill {
+        parts.push((color, vec![a]));
+    }
+    parts.iter_mut().for_each(|p| p.1 = p.1.iter().flat_map(|r| cut(r, rect)).collect());
+    parts.retain(|p| !p.1.is_empty());
+    parts
+}
+
+/// The parts of `area` that `hole` doesn't cover.
+fn cut(area: &RectF, hole: &RectF) -> Vec<RectF> {
+    let (low, high) = (area.bottom.max(hole.bottom).min(area.top), area.top.min(hole.top).max(area.bottom));
+    let parts = [
+        RectF { bottom: high.max(low), ..*area },
+        RectF { top: low, ..*area },
+        RectF { left: area.left, right: area.right.min(hole.left), bottom: low, top: high },
+        RectF { left: area.left.max(hole.right), right: area.right, bottom: low, top: high },
+    ];
+    parts.into_iter().filter(|r| r.right > r.left && r.top > r.bottom).collect()
+}
+
 /// Returns the areas in which something was removed or changed.
 fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rect: RectF, blackline: bool) -> Result<Vec<RectF>, String> {
     let mut changed = Vec::new();
@@ -864,11 +957,21 @@ fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rec
     for i in (0..page.count_objects()).rev() {
         let Some(obj) = page.get_object(i) else { continue };
         let Some(bounds) = obj.get_bounds().filter(|b| b.intersects(&rect)) else { continue };
-        let inside = rect.left <= bounds.left && bounds.right <= rect.right && rect.bottom <= bounds.bottom && bounds.top <= rect.top;
-        if !inside && obj.is_plain_box() {
-            continue;
-        }
         had_alternatives |= obj.remove_text_alternatives();
+        if let Some(b) = obj.plain_box() {
+            if passes_through(&bounds, &rect) {
+                continue;
+            }
+            for (color, pieces) in outside(&b, &rect) {
+                let lines: Vec<[(f32, f32); 4]> = pieces.iter().map(|r| rect_polyline(*r)).collect();
+                let lines: Vec<&[(f32, f32)]> = lines.iter().map(|l| &l[..]).collect();
+                let part = new_path(doc, &lines, true, PathStyle::Fill { rgba: color })?;
+                if !page.insert_object_at(&part, i) {
+                    part.destroy();
+                    return Err("Failed to insert object into page".to_string());
+                }
+            }
+        }
         // Text goes as a whole; anything else must not be missed outside the box.
         changed.push(if obj.is_text() { bounds } else { rect });
         if obj.get_type() == FPDF_PAGEOBJ_IMAGE && redact_image(doc, page, &obj, &rect) {
@@ -922,6 +1025,29 @@ mod tests {
 
     fn text_action(n: usize) -> EditAction {
         EditAction::InsertTextRun { page_index: 0, object_index: n, text: String::new(), page_x: 0.0, page_y: 0.0, font_size: 12.0 }
+    }
+
+    #[test]
+    fn cuts_a_box_out_of_another() {
+        let r = |left: f32, bottom: f32, right: f32, top: f32| RectF { left, top, right, bottom };
+        let hole = r(10.0, 10.0, 20.0, 20.0);
+        let area = |v: &[RectF]| v.iter().map(|r| (r.right - r.left) * (r.top - r.bottom)).sum::<f32>();
+        let cases = [
+            (r(12.0, 0.0, 14.0, 15.0), 20.0),
+            (r(0.0, 0.0, 30.0, 30.0), 800.0),
+            (r(12.0, 12.0, 15.0, 15.0), 0.0),
+            (r(0.0, 12.0, 15.0, 14.0), 20.0),
+            (r(25.0, 0.0, 30.0, 30.0), 150.0),
+            (r(0.0, 25.0, 30.0, 30.0), 150.0),
+        ];
+        for (from, left) in cases {
+            let parts = cut(&from, &hole);
+            assert_eq!(area(&parts), left);
+            assert!(parts.iter().all(|p| p.right <= hole.left || p.left >= hole.right || p.top <= hole.bottom || p.bottom >= hole.top));
+        }
+        assert!(passes_through(&r(0.0, 0.0, 30.0, 30.0), &hole) && passes_through(&r(0.0, 15.0, 30.0, 16.0), &hole));
+        assert!(!passes_through(&r(12.0, 0.0, 14.0, 15.0), &hole) && !passes_through(&r(0.0, 5.0, 30.0, 15.0), &hole));
+        assert!(!passes_through(&r(12.0, 15.0, 30.0, 16.0), &hole));
     }
 
     #[test]

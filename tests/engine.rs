@@ -508,11 +508,16 @@ fn redaction_keeps_everything_else(lib: &PdfiumLibrary) {
         let r = redact(&doc, form.as_ref(), &before, &open, target, area, true).unwrap_or_else(|e| panic!("{name}: {e}"));
         let clean = open(r.bytes).expect("reopen");
         assert_eq!(lib.open_document_from_bytes(clean.save_to_bytes().expect("save"), None).is_err(), password.is_some(), "{name}: stays protected");
-        if find(&readable(&clean.save_unprotected().expect("save")), b"SECRET").is_some() {
-            problems.push(format!("{name}: still readable"));
+        // In these, page 2 shows the same picture, so it has to stay there.
+        let shown_on: &[usize] = if name.ends_with("_damage") { &[1] } else { &[] };
+        let text = readable(&clean.save_unprotected().expect("save"));
+        // Bars that end inside the box must not tell how far they reached.
+        let secret: &[u8] = if name == "bars" { b"70.07" } else { b"SECRET" };
+        if find(&text, secret).is_some() != !shown_on.is_empty() {
+            problems.push(format!("{name}: wrong content left"));
         }
-        if !r.also_on.is_empty() {
-            problems.push(format!("{name}: wrongly says it is also on {:?}", r.also_on));
+        if r.also_on != shown_on {
+            problems.push(format!("{name}: says it is also on {:?}", r.also_on));
         }
         for (i, (a, b)) in old.iter().zip(&looks(&clean)).enumerate() {
             // A page that became a picture has slightly different edges, and patterns shift a little.
@@ -528,7 +533,7 @@ fn redaction_keeps_everything_else(lib: &PdfiumLibrary) {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// A text edit on a page PDFium can't write back is refused; one that only adds something isn't.
+/// A text edit on a page PDFium can't write back is noticed; adding something is always safe.
 fn edits_never_damage_the_page(lib: &PdfiumLibrary) {
     for name in ["d_inline", "d_sh", "d_tiling", "d_tr7", "d_cmyk"] {
         let doc = lib.open_document(&fixture(&format!("rewrite/{name}.pdf")), None).expect("open");
@@ -540,9 +545,20 @@ fn edits_never_damage_the_page(lib: &PdfiumLibrary) {
         zpdf::editor::remove_page_object(&doc, 0, stamp).expect("undo");
         assert_eq!(differing(&old, &look(), None), 0, "{name}: and so does taking it off");
         let (index, text, _) = hit_test_text_object(&doc.load_page(0).expect("page"), 55.0, 755.0, 6.0).expect("text");
-        let refused = edit_text_run(&doc, 0, index, &text, "help").expect_err(name);
-        assert!(refused.contains("look different"), "{name}: {refused}");
+        match edit_text_run(&doc, 0, index, &text, "help") {
+            Ok(edit) => assert!(edit.disturbed, "{name}: goes unnoticed"),
+            Err(e) => assert!(e.contains("can't edit"), "{name}: {e}"),
+        }
     }
+
+    // Here a group of objects borrows an image that the page itself doesn't use.
+    let stamped = |name: &str| {
+        let doc = lib.open_document(&fixture(&format!("rewrite/{name}.pdf")), None).expect("open");
+        assert!(zpdf::editor::has_groups(&doc.load_page(0).expect("page")));
+        zpdf::editor::adds_safely(&doc, 0, |d| zpdf::editor::insert_stamp_checkmark(d, 0, 100.0, 100.0, 20.0))
+    };
+    assert!(stamped("b_fallback_leak").is_err());
+    assert!(stamped("a_formsharesres").is_ok());
 }
 
 /// The value of a redacted field must be gone from the file, wherever it was stored.
@@ -579,6 +595,9 @@ fn ink(doc: &PdfDocument, left: usize, right: usize) -> usize {
     buf.chunks_exact(4).enumerate().filter(|(i, p)| (left..right).contains(&(i % w as usize)) && p[1] < 128).count()
 }
 
+const KEPT_FONT: TextEdit = TextEdit { similar_font: false, disturbed: false };
+const SIMILAR_FONT: TextEdit = TextEdit { similar_font: true, disturbed: false };
+
 /// Letters missing from an embedded font must not end up invisible or as empty boxes.
 fn text_edits_stay_visible(lib: &PdfiumLibrary) {
     let edit = |file: &str, new: &str| {
@@ -590,21 +609,21 @@ fn text_edits_stay_visible(lib: &PdfiumLibrary) {
         assert!(page_text(&doc, 0).contains(new), "{file} -> {new}: got {:?}", page_text(&doc, 0));
         (doc, result)
     };
-    assert_eq!(edit("subset", "olleH").1, TextEdit::KeptFont);
-    assert_eq!(edit("subset", "Hell o").1, TextEdit::KeptFont);
-    assert_eq!(edit("subset_box", "olleH").1, TextEdit::KeptFont);
+    assert_eq!(edit("subset", "olleH").1, KEPT_FONT);
+    assert_eq!(edit("subset", "Hell o").1, KEPT_FONT);
+    assert_eq!(edit("subset_box", "olleH").1, KEPT_FONT);
     for file in ["subset", "subset_box"] {
         let (doc, result) = edit(file, "Zebra park");
-        assert_eq!(result, TextEdit::SimilarFont, "{file}");
+        assert_eq!(result, SIMILAR_FONT, "{file}");
         assert!(ink(&doc, 50, 78) > 50 && ink(&doc, 150, 250) > 200, "{file}: the new letters are drawn");
     }
     // Words set apart by position only: the font has no space to type.
-    assert_eq!(edit("nospace", "Hello worl").1, TextEdit::SimilarFont);
+    assert_eq!(edit("nospace", "Hello worl").1, SIMILAR_FONT);
     // The page says how the text reads; that has to follow the edit.
-    assert_eq!(edit("actualtext", "Hexxo").1, TextEdit::KeptFont);
+    assert_eq!(edit("actualtext", "Hexxo").1, KEPT_FONT);
     assert!(!page_text(&edit("actualtext", "Hel").0, 0).contains("Hello"));
     // "fi" is a single shape here, so a lone f or i can't be shown with this font.
-    assert_eq!(edit("ligature", "ofice").1, TextEdit::SimilarFont);
+    assert_eq!(edit("ligature", "ofice").1, SIMILAR_FONT);
 }
 
 /// Letters a font lacks are either shown with another font or refused, never silently replaced.
