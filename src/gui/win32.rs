@@ -340,6 +340,7 @@ pub const LOGPIXELSX: i32 = 88;
 // Cursors
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_IBEAM: usize = 32513;
+pub const IDC_WAIT: usize = 32514;
 pub const IDC_CROSS: usize = 32515;
 pub const IDC_SIZENWSE: usize = 32642;
 pub const IDC_SIZENESW: usize = 32643;

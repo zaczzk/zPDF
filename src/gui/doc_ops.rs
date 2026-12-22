@@ -499,7 +499,6 @@ fn action_page(a: &EditAction) -> Option<usize> {
         EditAction::InsertTextRun { page_index, .. }
         | EditAction::InsertImage { page_index, .. }
         | EditAction::InsertStamp { page_index, .. }
-        | EditAction::MoveObject { page_index, .. }
         | EditAction::HighlightAnnot { page_index, .. } => Some(*page_index),
         _ => None,
     }
@@ -522,10 +521,6 @@ fn apply(app: &mut App, a: &mut EditAction, forward: bool) -> Result<(), String>
         EditAction::RotatePage { page_index, old_rotation, new_rotation } => {
             let page = pdf.load_page(*page_index)?;
             page.set_rotation(if forward { *new_rotation } else { *old_rotation });
-        }
-        EditAction::MoveObject { page_index, object_index, dx, dy } => {
-            let s = if forward { 1.0 } else { -1.0 };
-            editor::move_page_object(pdf, *page_index, *object_index, *dx * s, *dy * s)?;
         }
         EditAction::InsertTextRun { page_index, object_index, text, page_x, page_y, font_size } => {
             if forward {
@@ -813,6 +808,7 @@ fn snapshot_edit(
     app.sel_text = None;
     let Some(doc) = &mut app.doc else { return false };
     doc.pages.clear(doc.form.as_ref());
+    set_cursor(IDC_WAIT); // long documents take a few seconds; the next mouse move resets it
     let before = match doc.pdf.save_to_bytes() {
         Ok(b) => b,
         Err(e) => {
@@ -884,10 +880,10 @@ pub fn highlight_selection(app: &mut App) {
 
 pub fn redact(app: &mut App, page: usize, rect: RectF) {
     let blackline = !app.redact_clear;
-    let mut also_on = Vec::new();
+    let (mut also_on, mut as_picture) = (Vec::new(), false);
     let ok = snapshot_edit(app, page, page, |pdf, form, before| {
         let r = editor::redact(pdf, form, before.bytes, before.open, page, rect, blackline)?;
-        also_on = r.also_on;
+        (also_on, as_picture) = (r.also_on, r.as_picture);
         Ok(Some(r.bytes))
     });
     if !ok {
@@ -895,13 +891,16 @@ pub fn redact(app: &mut App, page: usize, rect: RectF) {
     }
     // Fields on other pages can share a redacted value, so every page is drawn anew.
     app.structure_changed();
-    if also_on.is_empty() {
-        app.toast("Redacted. Permanent once you save.", ToastKind::Info);
-    } else {
+    let message = if !also_on.is_empty() {
         let pages: Vec<String> = also_on.iter().take(5).map(|p| (p + 1).to_string()).collect();
         let more = if also_on.len() > 5 { " and more" } else { "" };
-        app.toast(format!("Redacted here, but the same picture is also on page {}{more}. Redact it there too.", pages.join(", ")), ToastKind::Info);
-    }
+        format!("Redacted here, but part of it is also on page {}{more}. Redact it there too.", pages.join(", "))
+    } else if as_picture {
+        "Redacted. This page is now a picture, so its text can't be selected or edited.".to_string()
+    } else {
+        "Redacted. Permanent once you save.".to_string()
+    };
+    app.toast(message, ToastKind::Info);
 }
 
 pub fn copy_selection(app: &mut App) {
@@ -1025,13 +1024,9 @@ pub fn move_text(app: &mut App, page: usize, object: usize, dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
-    let Some(doc) = &app.doc else { return };
-    match editor::move_page_object(&doc.pdf, page, object, dx, dy) {
-        Ok(()) => {
-            record(app, EditAction::MoveObject { page_index: page, object_index: object, dx, dy });
-            app.page_changed(page);
-        }
-        Err(e) => app.toast(format!("Couldn't move text: {e}"), ToastKind::Error),
+    let moved = snapshot_edit(app, page, page, |pdf, _, _| editor::move_page_object(pdf, page, object, dx, dy).map(|()| None));
+    if moved {
+        app.page_changed(page);
     }
 }
 

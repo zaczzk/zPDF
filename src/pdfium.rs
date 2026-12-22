@@ -106,6 +106,8 @@ pub const FWL_EVENTFLAG_ControlKey: i32 = 1 << 1;
 const FPDF_NO_INCREMENTAL: c_int = 1 << 1;
 /// Keeps only the used glyphs of fonts embedded for newly typed text.
 const FPDF_SUBSET_NEW_FONTS: c_int = 1 << 3;
+const FPDF_REMOVE_SECURITY: c_int = 3;
+const FPDF_SEGMENT_BEZIERTO: c_int = 1;
 
 const FPDF_FONT_TRUETYPE: c_int = 2;
 const FPDF_FORMFIELD_COMBOBOX: c_int = 4;
@@ -331,6 +333,8 @@ pdfium_exports! {
     fn FPDFPage_InsertObjectAtIndex(FPDF_PAGE, FPDF_PAGEOBJECT, usize) -> FPDF_BOOL;
     fn FPDFPageObj_CountMarks(FPDF_PAGEOBJECT) -> c_int;
     fn FPDFPageObj_GetMark(FPDF_PAGEOBJECT, c_ulong) -> *mut c_void;
+    fn FPDFPageObjMark_GetName(*mut c_void, *mut c_void, c_ulong, *mut c_ulong) -> FPDF_BOOL;
+    fn FPDFPageObj_RemoveMark(FPDF_PAGEOBJECT, *mut c_void) -> FPDF_BOOL;
     fn FPDFPageObjMark_RemoveParam(FPDF_PAGEOBJECT, *mut c_void, *const c_char) -> FPDF_BOOL;
     fn FPDFPageObj_GetFillColor(FPDF_PAGEOBJECT, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> FPDF_BOOL;
     fn FPDFPage_RemoveObject(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL;
@@ -351,6 +355,11 @@ pdfium_exports! {
     fn FPDFFont_GetGlyphPath(FPDF_FONT, c_uint, f32) -> *const c_void;
     fn FPDFGlyphPath_CountGlyphSegments(*const c_void) -> c_int;
     fn FPDFGlyphPath_GetGlyphPathSegment(*const c_void, c_int) -> *const c_void;
+    fn FPDFPath_CountSegments(FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPath_GetPathSegment(FPDF_PAGEOBJECT, c_int) -> *const c_void;
+    fn FPDFPathSegment_GetType(*const c_void) -> c_int;
+    fn FPDFTextObj_GetTextRenderMode(FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFTextObj_SetTextRenderMode(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL;
     fn FPDFPathSegment_GetPoint(*const c_void, *mut f32, *mut f32) -> FPDF_BOOL;
     fn FPDFText_SetText(FPDF_PAGEOBJECT, *const u16) -> FPDF_BOOL;
     fn FPDFText_LoadStandardFont(FPDF_DOCUMENT, *const c_char) -> FPDF_FONT;
@@ -763,6 +772,15 @@ impl PdfDocument {
     }
 
     pub fn save_to_bytes(&self) -> Result<Vec<u8>, String> {
+        self.save_with(FPDF_NO_INCREMENTAL | FPDF_SUBSET_NEW_FONTS)
+    }
+
+    /// The same bytes without password protection, for looking inside. Never written to disk.
+    pub fn save_unprotected(&self) -> Result<Vec<u8>, String> {
+        self.save_with(FPDF_REMOVE_SECURITY) // PDFium doesn't combine this with other flags
+    }
+
+    fn save_with(&self, flags: c_int) -> Result<Vec<u8>, String> {
         #[repr(C)]
         struct StreamWriter {
             writer: FPDF_FILEWRITE,
@@ -780,7 +798,7 @@ impl PdfDocument {
             writer: FPDF_FILEWRITE { version: 1, WriteBlock: write_block },
             buffer: Vec::with_capacity(64 * 1024),
         };
-        let ok = unsafe { (self.api.FPDF_SaveAsCopy)(self.raw, &mut stream.writer, FPDF_NO_INCREMENTAL | FPDF_SUBSET_NEW_FONTS) };
+        let ok = unsafe { (self.api.FPDF_SaveAsCopy)(self.raw, &mut stream.writer, flags) };
         if ok == 0 {
             return Err(format!("FPDF_SaveAsCopy failed: {}", last_error_message(&self.api)));
         }
@@ -1158,6 +1176,11 @@ impl PdfPage {
     /// extra rotation on top of the page's own /Rotate (which PDFium applies itself).
     pub fn render_into_buffer(&self, buffer: &mut [u8], width: i32, height: i32, stride: i32, rotate: i32, flags: i32) -> Result<(), String> {
         self.render_impl(buffer, width, height, stride, (0, 0, width, height), rotate, flags | SCREEN_FLAGS, None)
+    }
+
+    /// Renders the page's own content, without annotations and form fields, into a BGRA buffer.
+    pub fn render_content(&self, buffer: &mut [u8], width: i32, height: i32, rotate: i32) -> Result<(), String> {
+        self.render_impl(buffer, width, height, width * 4, (0, 0, width, height), rotate, 0, None)
     }
 
     /// Renders the whole page for paper into a `width`×`height` BGRA buffer, turned by `rotate`
@@ -1547,6 +1570,65 @@ impl PdfPageObject {
         let (mut r, mut g, mut b, mut a) = (0, 0, 0, 0);
         let ok = unsafe { (self.api.FPDFPageObj_GetFillColor)(self.raw, &mut r, &mut g, &mut b, &mut a) };
         (ok != 0).then_some((r as u8, g as u8, b as u8, a as u8))
+    }
+
+    /// True for a straight line or an upright rectangle: a border or background, not a drawing.
+    pub fn is_plain_box(&self) -> bool {
+        const MOST_SEGMENTS: i32 = 6;
+        if self.get_type() != FPDF_PAGEOBJ_PATH {
+            return false;
+        }
+        let count = unsafe { (self.api.FPDFPath_CountSegments)(self.raw) };
+        if !(2..=MOST_SEGMENTS).contains(&count) {
+            return false;
+        }
+        let mut points = Vec::new();
+        for i in 0..count {
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            unsafe {
+                let segment = (self.api.FPDFPath_GetPathSegment)(self.raw, i);
+                if segment.is_null()
+                    || (self.api.FPDFPathSegment_GetType)(segment) == FPDF_SEGMENT_BEZIERTO
+                    || (self.api.FPDFPathSegment_GetPoint)(segment, &mut x, &mut y) == 0
+                {
+                    return false;
+                }
+            }
+            points.push((x, y));
+        }
+        let distinct = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            v.len()
+        };
+        distinct(points.iter().map(|p| p.0).collect()) <= 2 && distinct(points.iter().map(|p| p.1).collect()) <= 2
+    }
+
+    /// Fill, outline, invisible and so on, as in the PDF `Tr` operator.
+    pub fn text_mode(&self) -> i32 {
+        unsafe { (self.api.FPDFTextObj_GetTextRenderMode)(self.raw) }
+    }
+
+    pub fn set_text_mode(&self, mode: i32) -> bool {
+        unsafe { (self.api.FPDFTextObj_SetTextRenderMode)(self.raw, mode) != 0 }
+    }
+
+    /// Unties the object from what marked content says about it: descriptions, or the original of
+    /// a placed picture. Only layers stay, because they decide whether it is visible.
+    pub fn remove_marks(&self) {
+        unsafe {
+            for i in (0..(self.api.FPDFPageObj_CountMarks)(self.raw).max(0)).rev() {
+                let mark = (self.api.FPDFPageObj_GetMark)(self.raw, i as c_ulong);
+                let (mut name, mut bytes) = ([0u16; 8], 0);
+                if mark.is_null() {
+                    continue;
+                }
+                let read = (self.api.FPDFPageObjMark_GetName)(mark, name.as_mut_ptr() as *mut c_void, std::mem::size_of_val(&name) as c_ulong, &mut bytes);
+                if read == 0 || !name.starts_with(&[b'O' as u16, b'C' as u16, 0]) {
+                    (self.api.FPDFPageObj_RemoveMark)(self.raw, mark);
+                }
+            }
+        }
     }
 
     /// Removes the hidden text that marked content offers to screen readers and for copying.

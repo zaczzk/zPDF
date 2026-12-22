@@ -9,8 +9,10 @@
 //! valid. Names and structure are never encrypted, so this works for protected files as well. An
 //! object that was only used by a blanked entry is dropped the next time PDFium saves.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Set on annotations before PDFium removes them from the page, to recognise them if something
 /// else (the form's field list, a pop-up, the structure tree) keeps them in the file.
@@ -213,8 +215,8 @@ impl Parser<'_> {
         }
     }
 
-    /// Skips stream data; `self.at` is just after the "stream" keyword.
-    fn skip_stream(&mut self, length: Option<usize>) -> Option<()> {
+    /// Skips stream data and returns where it is; `self.at` is just after the "stream" keyword.
+    fn skip_stream(&mut self, length: Option<usize>) -> Option<Range<usize>> {
         if self.starts_with(b"\r\n") {
             self.at += 2;
         } else if self.peek().is_some_and(|c| c == b'\n' || c == b'\r') {
@@ -227,35 +229,86 @@ impl Parser<'_> {
             }
             p.starts_with(b"endstream").then_some(p.at + 9)
         };
-        self.at = match length.and_then(|n| self.at.checked_add(n)).and_then(ends_at) {
-            Some(end) => end,
-            None => self.at + self.b[self.at..].windows(9).position(|w| w == b"endstream")? + 9,
-        };
-        Some(())
+        let start = self.at;
+        if let Some((n, end)) = length.and_then(|n| Some((n, ends_at(start.checked_add(n)?)?))) {
+            self.at = end;
+            return Some(start..start + n);
+        }
+        let n = self.b[start..].windows(9).position(|w| w == b"endstream")?;
+        self.at = start + n + 9;
+        Some(start..start + n)
     }
+}
+
+/// Resources that can hold content of their own. (Colour spaces and shadings only describe colours.)
+const RESOURCE_KINDS: [&str; 5] = ["XObject", "Pattern", "ExtGState", "Properties", "Font"];
+/// Keys that lead from content back to the document around it.
+const NOT_CONTENT: [&[u8]; 8] = [b"Resources", b"Parent", b"P", b"Pg", b"Popup", b"Dest", b"A", b"StructParent"];
+
+type Names = Rc<HashSet<Vec<u8>>>;
+
+/// What it takes to draw something.
+#[derive(Default)]
+struct Drawn {
+    /// Objects: images, forms, patterns and whatever they refer to.
+    objects: BTreeSet<u32>,
+    /// Resource entries, by where they start in the file.
+    entries: HashSet<usize>,
+    /// Resource entries written out in place, as bytes.
+    inline: HashSet<Vec<u8>>,
+}
+
+/// Traces of redacted content in resource lists. See `PdfFile::leftovers`.
+pub struct Leftovers {
+    /// Objects nothing draws any more.
+    pub gone: BTreeSet<u32>,
+    /// The entries that still name them.
+    entries: Vec<Range<usize>>,
+    /// Pages that still draw an image, form or pattern the page has lost.
+    pub also_on: Vec<usize>,
 }
 
 /// A complete PDF as written by PDFium: every object in the clear, no object streams.
 pub struct PdfFile {
     bytes: Vec<u8>,
     objects: BTreeMap<u32, Value>,
+    /// Where each stream's data is.
+    streams: BTreeMap<u32, Range<usize>>,
     root: u32,
+    protected: bool,
+    /// Names in content streams, by object. None: can't be read.
+    names: RefCell<HashMap<u32, Option<Names>>>,
+}
+
+/// Everything about a file that `PdfFile::read` finds.
+struct Contents {
+    objects: BTreeMap<u32, Value>,
+    streams: BTreeMap<u32, Range<usize>>,
+    root: u32,
+    protected: bool,
 }
 
 impl PdfFile {
     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
-        let (objects, root) = Self::read(&bytes).ok_or("this PDF has a structure zPDF can't clean completely")?;
-        Ok(PdfFile { bytes, objects, root })
+        let Contents { objects, streams, root, protected } = Self::read(&bytes).ok_or("this PDF has a structure zPDF can't clean completely")?;
+        Ok(PdfFile { bytes, objects, streams, root, protected, names: RefCell::default() })
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 
-    fn read(bytes: &[u8]) -> Option<(BTreeMap<u32, Value>, u32)> {
+    /// Whether strings and streams are encrypted.
+    pub fn is_protected(&self) -> bool {
+        self.protected
+    }
+
+    fn read(bytes: &[u8]) -> Option<Contents> {
         let mut p = Parser { b: bytes, at: 0 };
         let mut objects = BTreeMap::new();
+        let mut streams = BTreeMap::new();
         let mut root = None;
+        let mut protected = false;
         loop {
             p.skip_space();
             let Some(number) = p.integer() else { break };
@@ -279,8 +332,9 @@ impl PdfFile {
                 }
                 if d.name("Type") == Some(b"XRef") {
                     root = d.reference("Root");
+                    protected = d.has("Encrypt");
                 }
-                p.skip_stream(length)?;
+                streams.insert(number, p.skip_stream(length)?);
                 p.skip_space();
             }
             if p.word() != b"endobj" {
@@ -292,9 +346,10 @@ impl PdfFile {
             p.at += at + 7;
             if let Some(Value::Dict(d)) = p.value(0) {
                 root = d.reference("Root").or(root);
+                protected |= d.has("Encrypt");
             }
         }
-        Some((objects, root?))
+        Some(Contents { objects, streams, root: root?, protected })
     }
 
     fn resolve<'a>(&'a self, value: &'a Value) -> Option<&'a Value> {
@@ -335,118 +390,265 @@ impl PdfFile {
         self.object(self.root)
     }
 
-    /// Object numbers of the pages, in order.
+    /// Object numbers of the pages, in order. A page can be listed more than once.
     fn pages(&self) -> Vec<u32> {
+        const MOST: usize = 1_000_000;
+        fn walk(f: &PdfFile, n: u32, path: &mut Vec<u32>, pages: &mut Vec<u32>, steps: &mut usize) {
+            *steps += 1;
+            let Some(d) = f.object(n) else { return };
+            if path.contains(&n) || path.len() > MAX_DEPTH || *steps > MOST {
+                return;
+            }
+            if !d.has("Kids") {
+                return pages.push(n);
+            }
+            path.push(n);
+            for kid in f.items(d.get("Kids")) {
+                if let Value::Ref(n) = kid {
+                    walk(f, *n, path, pages, steps);
+                }
+            }
+            path.pop();
+        }
         let mut pages = Vec::new();
-        let mut seen = HashSet::new();
-        let mut todo: Vec<u32> = self.catalog().and_then(|c| c.reference("Pages")).into_iter().collect();
-        while let Some(n) = todo.pop() {
-            let Some(d) = self.object(n) else { continue };
-            if !seen.insert(n) {
-                continue;
-            }
-            if d.has("Kids") {
-                todo.extend(self.items(d.get("Kids")).iter().rev().filter_map(|v| if let Value::Ref(n) = v { Some(*n) } else { None }));
-            } else {
-                pages.push(n);
-            }
+        if let Some(n) = self.catalog().and_then(|c| c.reference("Pages")) {
+            walk(self, n, &mut Vec::new(), &mut pages, &mut 0);
         }
         pages
     }
 
-    /// Images and forms a page can draw, including those inside its forms, patterns and annotations.
-    fn page_xobjects(&self, page: u32) -> BTreeSet<u32> {
-        let mut found = BTreeSet::new();
+    /// The names a content stream mentions, whatever for. None if it can't be read.
+    fn names_in(&self, stream: u32) -> Option<Names> {
+        if let Some(known) = self.names.borrow().get(&stream) {
+            return known.clone();
+        }
+        let names = self.stream_data(stream).map(|data| {
+            let mut p = Parser { b: &data, at: 0 };
+            let mut names = HashSet::new();
+            // Also looks into strings and image data: a name too many does no harm.
+            while let Some(i) = data[p.at..].iter().position(|&c| c == b'/') {
+                p.at += i;
+                names.insert(p.name());
+            }
+            Rc::new(names)
+        });
+        self.names.borrow_mut().insert(stream, names.clone());
+        names
+    }
+
+    /// A stream's data, decompressed. None for the rarer kinds of compression.
+    fn stream_data(&self, number: u32) -> Option<Vec<u8>> {
+        const LIMIT: usize = 256 << 20;
+        let mut data = self.bytes.get(self.streams.get(&number)?.clone())?.to_vec();
+        let d = self.object(number)?;
+        if self.items(d.get("DecodeParms")).iter().any(|v| matches!(self.resolve(v), Some(Value::Dict(d)) if d.has("Predictor"))) {
+            return None;
+        }
+        for filter in self.items(d.get("Filter")) {
+            data = match self.resolve(filter)? {
+                Value::Name(n) if n == b"FlateDecode" || n == b"Fl" => crate::inflate::inflate(&data, LIMIT)?,
+                Value::Name(n) if n == b"ASCIIHexDecode" || n == b"AHx" => ascii_hex(&data)?,
+                Value::Name(n) if n == b"ASCII85Decode" || n == b"A85" => ascii_85(&data)?,
+                _ => return None,
+            };
+        }
+        Some(data)
+    }
+
+    /// All names in several content streams together.
+    fn names_in_all<'a>(&self, streams: impl IntoIterator<Item = &'a Value>) -> Option<Names> {
+        let mut all: Option<Names> = None;
+        for v in streams {
+            let Value::Ref(n) = v else { return None };
+            let names = self.names_in(*n)?;
+            all = Some(match all {
+                None => names,
+                Some(a) => Rc::new(a.union(&names).cloned().collect()),
+            });
+        }
+        Some(all.unwrap_or_default())
+    }
+
+    /// Follows everything a page and its annotations draw.
+    fn draw(&self, page: u32) -> Drawn {
+        enum Work<'a> {
+            /// Content that uses these names (None: possibly all) from these resources.
+            Content(Option<Names>, &'a Dict),
+            /// Something drawn; the resources are for forms without their own.
+            Thing(&'a Value, Option<&'a Dict>),
+        }
+        let mut drawn = Drawn::default();
+        let Some(dict) = self.object(page) else { return drawn };
         // Resources can be inherited from the page tree.
-        let mut node = Some(page);
-        let mut todo: Vec<&Dict> = Vec::new();
+        let (mut resources, mut node) = (None, Some(dict));
         for _ in 0..MAX_DEPTH {
-            let Some(d) = node.and_then(|n| self.object(n)) else { break };
-            if let Some(r) = self.sub_dict(d, "Resources") {
-                todo.push(r);
+            let Some(d) = node else { break };
+            resources = self.sub_dict(d, "Resources");
+            if resources.is_some() {
                 break;
             }
-            node = d.reference("Parent");
+            node = self.sub_dict(d, "Parent");
         }
-        let mut looks: Vec<(&Value, usize)> = Vec::new();
-        for annot in self.object(page).map(|d| self.items(d.get("Annots"))).unwrap_or_default() {
+        let mut todo: Vec<Work> = Vec::new();
+        if let Some(r) = resources {
+            todo.push(Work::Content(self.names_in_all(self.items(dict.get("Contents"))), r));
+        }
+        for annot in self.items(dict.get("Annots")) {
             if let Some(Value::Dict(a)) = self.resolve(annot) {
-                looks.extend(a.get("AP").map(|v| (v, 0)));
+                todo.extend(a.get("AP").map(|v| Work::Thing(v, resources)));
             }
         }
-        // /AP holds one picture per state, or a dictionary of them.
-        while let Some((look, level)) = looks.pop() {
-            let Some(Value::Dict(d)) = self.resolve(look) else { continue };
-            todo.extend(self.sub_dict(d, "Resources"));
-            if level < 2 && !d.has("Length") {
-                looks.extend(d.0.iter().map(|e| (&e.value, level + 1)));
+        // Forms that borrow the resources of whatever draws them, with those resources.
+        let mut borrowed: HashSet<(u32, *const Dict)> = HashSet::new();
+        while let Some(work) = todo.pop() {
+            let (value, around) = match work {
+                Work::Content(names, resources) => {
+                    for kind in RESOURCE_KINDS {
+                        let Some(list) = self.sub_dict(resources, kind) else { continue };
+                        for e in list.0.iter().filter(|e| names.as_ref().is_none_or(|n| n.contains(&e.key))) {
+                            // Ordinary fonts hold letter shapes, not text.
+                            if kind == "Font" && !matches!(self.resolve(&e.value), Some(Value::Dict(d)) if d.name("Subtype") == Some(b"Type3")) {
+                                continue;
+                            }
+                            drawn.entries.insert(e.span.start);
+                            if !matches!(e.value, Value::Ref(_)) {
+                                drawn.inline.insert(self.bytes[e.span.clone()].to_vec());
+                            }
+                            todo.push(Work::Thing(&e.value, Some(resources)));
+                        }
+                    }
+                    continue;
+                }
+                Work::Thing(value, around) => (value, around),
+            };
+            let (number, value) = match value {
+                Value::Ref(n) => match self.objects.get(n) {
+                    Some(v) => (Some(*n), v),
+                    None => continue,
+                },
+                v => (None, v),
+            };
+            let d = match value {
+                Value::Dict(d) => d,
+                Value::Array(a) => {
+                    if number.is_none_or(|n| drawn.objects.insert(n)) {
+                        todo.extend(a.iter().map(|v| Work::Thing(v, around)));
+                    }
+                    continue;
+                }
+                Value::Ref(_) => {
+                    todo.push(Work::Thing(value, around));
+                    continue;
+                }
+                _ => {
+                    drawn.objects.extend(number);
+                    continue;
+                }
+            };
+            if matches!(d.name("Type"), Some(b"Page" | b"Pages" | b"Catalog" | b"OCG" | b"OCMD" | b"StructElem" | b"StructTreeRoot")) {
+                continue;
             }
-        }
-        while let Some(resources) = todo.pop() {
-            for kind in ["XObject", "Pattern"] {
-                let Some(list) = self.sub_dict(resources, kind) else { continue };
-                for e in &list.0 {
-                    let Value::Ref(n) = e.value else { continue };
-                    if found.insert(n) {
-                        todo.extend(self.object(n).and_then(|d| self.sub_dict(d, "Resources")));
+            let own = self.sub_dict(d, "Resources");
+            let is_type3 = d.name("Subtype") == Some(b"Type3");
+            let is_content = is_type3 || (d.has("BBox") && number.is_some_and(|n| self.streams.contains_key(&n)));
+            if let Some(n) = number {
+                let first = drawn.objects.insert(n);
+                let again = is_content && own.is_none() && around.is_some_and(|r| borrowed.insert((n, r)));
+                if !first && !again {
+                    continue;
+                }
+                if is_content {
+                    if let Some(r) = own.or(around) {
+                        let names = if is_type3 {
+                            self.names_in_all(self.sub_dict(d, "CharProcs").into_iter().flat_map(|c| c.0.iter().map(|e| &e.value)))
+                        } else {
+                            self.names_in(n)
+                        };
+                        todo.push(Work::Content(names, r));
                     }
                 }
             }
+            todo.extend(d.0.iter().filter(|e| !NOT_CONTENT.contains(&&e.key[..])).map(|e| Work::Thing(&e.value, around)));
         }
-        found
+        drawn
     }
 
-    /// Images and forms that page `index` could draw in `before` and no longer can.
-    pub fn removed_xobjects(&self, before: &PdfFile, index: usize) -> BTreeSet<u32> {
-        let of = |f: &PdfFile| f.pages().get(index).map(|&p| f.page_xobjects(p)).unwrap_or_default();
-        of(before).difference(&of(self)).copied().collect()
-    }
-
-    /// Pages whose resources still lead to one of `objects`.
-    pub fn pages_using(&self, objects: &BTreeSet<u32>) -> Vec<usize> {
-        if objects.is_empty() {
-            return Vec::new();
+    /// Finds what page `index` drew in `before` and doesn't draw in this version of the file.
+    pub fn leftovers(&self, before: &PdfFile, index: usize) -> Leftovers {
+        let pages = self.pages();
+        let of = |f: &PdfFile, pages: &[u32]| pages.get(index).map(|&p| f.draw(p)).unwrap_or_default();
+        let (old, new) = (of(before, &before.pages()), of(self, &pages));
+        let mut gone: BTreeSet<u32> = old.objects.difference(&new.objects).copied().filter(|n| self.objects.contains_key(n)).collect();
+        let pictures: BTreeSet<u32> = gone.iter().copied().filter(|&n| self.is_picture(n)).collect();
+        let mut used = new.entries;
+        let mut also_on = Vec::new();
+        for (i, &page) in pages.iter().enumerate() {
+            if i == index || (gone.is_empty() && old.inline.is_empty()) {
+                continue;
+            }
+            let other = self.draw(page);
+            if !other.objects.is_disjoint(&pictures) {
+                also_on.push(i);
+            }
+            gone.retain(|n| !other.objects.contains(n));
+            used.extend(other.entries);
         }
-        self.pages().iter().enumerate().filter(|(_, &p)| !self.page_xobjects(p).is_disjoint(objects)).map(|(i, _)| i).collect()
+        let mut entries = Vec::new();
+        self.each_dict(|d| {
+            for list in RESOURCE_KINDS.iter().filter_map(|k| self.sub_dict(d, k)) {
+                entries.extend(list.0.iter().filter(|e| match &e.value {
+                    Value::Ref(n) => gone.contains(n),
+                    _ => !used.contains(&e.span.start) && old.inline.contains(&self.bytes[e.span.clone()]),
+                }).map(|e| e.span.clone()));
+            }
+        });
+        Leftovers { gone, entries, also_on }
     }
 
-    /// Which of `objects` are in the file at all.
-    pub fn present(&self, objects: &BTreeSet<u32>) -> BTreeSet<u32> {
-        objects.iter().copied().filter(|n| self.objects.contains_key(n)).collect()
+    /// An image, or a group of drawing instructions.
+    fn is_picture(&self, number: u32) -> bool {
+        self.streams.contains_key(&number) && self.object(number).is_some_and(|d| d.has("BBox") || d.name("Subtype") == Some(b"Image"))
     }
 
-    /// Blanks every resource entry that names one of `objects`, so the next save drops them.
-    pub fn forget(mut self, objects: &BTreeSet<u32>) -> Vec<u8> {
-        let mut blank = Vec::new();
+    /// Calls `f` for every dictionary in the file, however deep.
+    fn each_dict<'a>(&'a self, mut f: impl FnMut(&'a Dict)) {
         let mut todo: Vec<&Value> = self.objects.values().collect();
         while let Some(v) = todo.pop() {
             match v {
                 Value::Dict(d) => {
-                    for e in &d.0 {
-                        match &e.value {
-                            Value::Ref(n) if objects.contains(n) => blank.push(e.span.clone()),
-                            v => todo.push(v),
-                        }
-                    }
+                    f(d);
+                    todo.extend(d.0.iter().map(|e| &e.value));
                 }
                 Value::Array(a) => todo.extend(a),
                 _ => {}
             }
         }
+    }
+
+    /// Which of the images and drawings in `objects` are in this file at all.
+    pub fn pictures_left(&self, objects: &BTreeSet<u32>) -> BTreeSet<u32> {
+        objects.iter().copied().filter(|&n| self.is_picture(n)).collect()
+    }
+
+    /// Blanks every entry that names one of `objects`, so the next save drops them.
+    pub fn forget(mut self, objects: &BTreeSet<u32>) -> Vec<u8> {
+        let mut blank = Vec::new();
+        self.each_dict(|d| blank.extend(d.0.iter().filter(|e| matches!(&e.value, Value::Ref(n) if objects.contains(n))).map(|e| e.span.clone())));
         for span in blank {
             self.bytes[span].fill(b' ');
         }
         self.bytes
     }
 
-    /// Blanks what can still give away content removed from page `index`:
+    /// Everything that can still give away content removed from page `index`:
+    /// - the resource entries in `leftovers`
     /// - everything in annotations and form fields marked with `REMOVED_MARK`, and the value a
     ///   field shares with its parent and its other boxes
     /// - the XML copy of a form's data (XFA)
     /// - the page's thumbnail and other programs' private page data
     /// - text alternatives in the structure tree for that page
-    pub fn scrub_redacted(mut self, index: usize) -> Vec<u8> {
-        let mut blank: Vec<Range<usize>> = Vec::new();
+    fn traces(&self, index: usize, leftovers: &Leftovers) -> Vec<Range<usize>> {
+        let mut blank = leftovers.entries.clone();
         self.collect_fields(&mut blank);
         if let Some(c) = self.catalog() {
             take(c, &["PieceInfo"], &mut blank);
@@ -460,15 +662,46 @@ impl PdfFile {
             }
             self.collect_text_alternatives(page, &mut blank);
         }
+        blank
+    }
+
+    /// Blanks the traces of content removed from page `index`. `original` is the same document as
+    /// it is to be stored, if this is an unprotected copy of it.
+    pub fn scrub_redacted(mut self, index: usize, leftovers: &Leftovers, original: Option<PdfFile>) -> Result<Vec<u8>, String> {
+        let mut blank = self.traces(index, leftovers);
+        if let Some(mut original) = original {
+            let mut places = HashMap::new();
+            for (n, v) in &self.objects {
+                original.objects.get(n).and_then(|o| align(v, o, &mut places)).ok_or("this protected PDF can't be cleaned completely")?;
+            }
+            for span in &mut blank {
+                *span = places.get(&span.start).cloned().ok_or("this protected PDF can't be cleaned completely")?;
+            }
+            std::mem::swap(&mut self.bytes, &mut original.bytes);
+        }
         for span in blank {
             self.bytes[span].fill(b' ');
         }
-        self.bytes
+        Ok(self.bytes)
+    }
+
+    /// A field's type, which it can share with its parents.
+    fn field_type<'a>(&'a self, field: &'a Dict) -> Option<&'a [u8]> {
+        let mut node = Some(field);
+        for _ in 0..MAX_DEPTH {
+            let d = node?;
+            if d.has("FT") {
+                return d.name("FT");
+            }
+            node = self.sub_dict(d, "Parent");
+        }
+        None
     }
 
     fn collect_fields(&self, blank: &mut Vec<Range<usize>>) {
         let mark = REMOVED_MARK.to_str().unwrap_or_default();
         let mut signature = false;
+        let mut boxes_of: HashSet<*const Dict> = HashSet::new();
         for d in self.objects.values().filter_map(|v| if let Value::Dict(d) = v { Some(d) } else { None }) {
             if !d.has(mark) {
                 continue;
@@ -476,7 +709,11 @@ impl PdfFile {
             // Keep only what ties the empty shell into the document.
             const KEEP: [&str; 8] = ["Type", "Subtype", "FT", "Ff", "Kids", "Parent", "Rect", "P"];
             blank.extend(d.0.iter().filter(|e| !KEEP.iter().any(|k| k.as_bytes() == e.key)).map(|e| e.span.clone()));
-            signature |= d.name("FT") == Some(b"Sig");
+            if let Some(popup) = self.sub_dict(d, "Popup") {
+                take(popup, &["Contents", "RC", "T", "Subj", "AP"], blank);
+            }
+            let kind = self.field_type(d);
+            signature |= kind == Some(b"Sig");
             if d.name("Subtype") != Some(b"Widget") {
                 continue;
             }
@@ -484,13 +721,12 @@ impl PdfFile {
             for level in 0..MAX_DEPTH {
                 let Some(parent) = node else { break };
                 take(parent, &["V", "DV", "RV", "TU", "I"], blank);
-                signature |= parent.name("FT") == Some(b"Sig");
-                if parent.name("FT") != Some(b"Btn") {
+                if kind != Some(b"Btn") {
                     take(parent, &["Opt"], blank); // the choices of a list
                 }
                 // Other boxes of the same field show the same value. (Radio buttons each stand
                 // for a different one.)
-                if level == 0 && !d.has("T") && parent.name("FT").is_some_and(|t| t != b"Btn") {
+                if level == 0 && !d.has("T") && kind.is_some_and(|t| t != b"Btn") && boxes_of.insert(parent) {
                     for kid in self.items(parent.get("Kids")) {
                         if let Some(Value::Dict(k)) = self.resolve(kid) {
                             take(k, &["V", "DV", "RV", "TU", "I", "Opt", "AP"], blank);
@@ -558,6 +794,54 @@ impl PdfFile {
     }
 }
 
+/// Records where each entry of `a` is in `b`, another copy of the same object.
+fn align(a: &Value, b: &Value, places: &mut HashMap<usize, Range<usize>>) -> Option<()> {
+    match (a, b) {
+        (Value::Dict(a), Value::Dict(b)) if a.0.len() == b.0.len() => a.0.iter().zip(&b.0).try_for_each(|(a, b)| {
+            places.insert(a.span.start, b.span.clone());
+            (a.key == b.key).then_some(())?;
+            align(&a.value, &b.value, places)
+        }),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a.iter().zip(b).try_for_each(|(a, b)| align(a, b, places)),
+        (Value::Ref(a), Value::Ref(b)) => (a == b).then_some(()),
+        (Value::Name(a), Value::Name(b)) => (a == b).then_some(()),
+        (Value::Other, Value::Other) => Some(()),
+        _ => None,
+    }
+}
+
+fn ascii_hex(data: &[u8]) -> Option<Vec<u8>> {
+    let end = data.iter().position(|&c| c == b'>').unwrap_or(data.len());
+    let digits: Option<Vec<u8>> = data[..end].iter().filter(|c| !is_space(**c)).map(|&c| (c as char).to_digit(16).map(|d| d as u8)).collect();
+    Some(digits?.chunks(2).map(|p| p[0] << 4 | p.get(1).copied().unwrap_or(0)).collect())
+}
+
+fn ascii_85(data: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut group) = (Vec::new(), Vec::new());
+    for &c in data.iter().filter(|c| !is_space(**c)).take_while(|&&c| c != b'~') {
+        match c {
+            b'z' if group.is_empty() => out.extend([0; 4]),
+            b'!'..=b'u' => group.push(c - b'!'),
+            _ => return None,
+        }
+        if group.len() == 5 {
+            out.extend(base_85(&group)?);
+            group.clear();
+        }
+    }
+    if group.len() > 1 {
+        let n = group.len() - 1;
+        group.resize(5, 84);
+        out.extend(&base_85(&group)?[..n]);
+    }
+    Some(out)
+}
+
+fn base_85(group: &[u8]) -> Option<[u8; 4]> {
+    let n = group.iter().fold(0u64, |n, &d| n * 85 + d as u64);
+    u32::try_from(n).ok().map(u32::to_be_bytes)
+}
+
 /// Adds the spans of the entries named in `keys`.
 fn take(d: &Dict, keys: &[&str], blank: &mut Vec<Range<usize>>) {
     blank.extend(d.0.iter().filter(|e| keys.iter().any(|k| k.as_bytes() == e.key)).map(|e| e.span.clone()));
@@ -569,6 +853,53 @@ mod tests {
 
     fn file(objects: &str) -> Vec<u8> {
         format!("%PDF-1.7\r\n%\u{a1}\u{b3}\r\n{objects}xref\r\n0 1\r\ntrailer\r\n<</Root 1 0 R /Size 9>>\r\nstartxref\r\n0\r\n%%EOF\r\n").into_bytes()
+    }
+
+    fn scrub(f: PdfFile) -> Vec<u8> {
+        let l = f.leftovers(&f, 0);
+        f.scrub_redacted(0, &l, None).unwrap()
+    }
+
+    #[test]
+    fn text_encodings() {
+        assert_eq!(ascii_hex(b"48 65 6C6c 7>zz").as_deref(), Some(&b"Hellp"[..]));
+        assert_eq!(ascii_85(b"87cUR D]i,\"E bo7~>").as_deref(), Some(&b"Hello World"[..]));
+        assert_eq!(ascii_85(b"\x7f"), None);
+        assert_eq!(ascii_85(b"uuuuu"), None);
+    }
+
+    /// Two pages share one list of resources; the first stops drawing the picture in it.
+    #[test]
+    fn follows_what_content_draws() {
+        let with = |one: &str, two: &str| {
+            let stream = |n: u32, dict: &str, data: &str| format!("{n} 0 obj\r\n<<{dict}/Length {}>>stream\r\n{data}\r\nendstream\r\nendobj\r\n", data.len());
+            let mut objects = String::from(concat!(
+                "1 0 obj\r\n<</Type/Catalog/Pages 2 0 R >>\r\nendobj\r\n",
+                "2 0 obj\r\n<</Kids[ 3 0 R  4 0 R  3 0 R ]/Type/Pages/Resources 5 0 R >>\r\nendobj\r\n",
+                "3 0 obj\r\n<</Type/Page/Parent 2 0 R /Contents 6 0 R >>\r\nendobj\r\n",
+                "4 0 obj\r\n<</Type/Page/Parent 2 0 R /Contents[ 7 0 R ]>>\r\nendobj\r\n",
+                "5 0 obj\r\n<</XObject<</Pic 8 0 R /Logo 9 0 R >>/Properties<</M<</ActualText(X)>>>>>>\r\nendobj\r\n",
+            ));
+            objects += &stream(6, "", one);
+            objects += &stream(7, "", two);
+            objects += &stream(8, "/Subtype/Image", "PIC");
+            objects += &stream(9, "/Subtype/Form/BBox[0 0 1 1]", "0 g");
+            PdfFile::parse(file(&objects)).unwrap()
+        };
+        let before = with("/M BDC /Pic Do EMC /Logo Do", "/Logo Do");
+        assert_eq!(before.pages(), [3, 4, 3]);
+        let after = with("/Logo Do", "/Logo Do");
+        let l = after.leftovers(&before, 1);
+        assert!(l.gone.is_empty() && l.entries.is_empty(), "the second page never drew it");
+        // The page is listed twice, so its other listing has lost the picture as well.
+        let l = after.leftovers(&before, 0);
+        assert_eq!((l.gone.iter().copied().collect::<Vec<_>>(), l.also_on.len()), (vec![8], 0));
+        let text = String::from_utf8(after.scrub_redacted(0, &l, None).unwrap().split_off(20)).unwrap();
+        assert!(!text.contains("/Pic") && !text.contains("ActualText") && text.contains("/Logo 9 0 R"));
+        let shown = with("/Logo Do", "/Logo Do /Pic Do");
+        let l = shown.leftovers(&before, 0);
+        assert!(l.gone.is_empty());
+        assert_eq!(l.also_on, [1]);
     }
 
     #[test]
@@ -584,7 +915,7 @@ mod tests {
             "8 0 obj\r\n<</FT/Tx/T(name)/V(VALUE)/zPDFRemoved()/Subtype/Widget>>\r\nendobj\r\n",
             "9 0 obj\r\n<</Length 24>>stream\r\nendobj endstream (/V(X)\r\nendstream\r\nendobj\r\n",
         ));
-        let out = PdfFile::parse(bytes.clone()).unwrap().scrub_redacted(0);
+        let out = scrub(PdfFile::parse(bytes.clone()).unwrap());
         assert_eq!(out.len(), bytes.len());
         let text = String::from_utf8_lossy(&out);
         for gone in ["ONE", "VALUE", "(name)", "XFA", "/Thumb 9", "zPDFRemoved"] {
@@ -601,7 +932,7 @@ mod tests {
         assert!(PdfFile::parse(good.clone()).unwrap().pages().is_empty(), "a page tree that loops ends");
         for n in 0..good.len() {
             if let Ok(f) = PdfFile::parse(good[..n].to_vec()) {
-                f.scrub_redacted(0);
+                scrub(f);
             }
         }
         let deep = format!("1 0 obj\r\n{}\r\nendobj\r\n", "[".repeat(100_000));

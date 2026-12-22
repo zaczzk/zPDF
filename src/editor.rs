@@ -54,13 +54,6 @@ pub enum EditAction {
         width_pt: f64,
         height_pt: f64,
     },
-    /// A page object translated by (dx, dy) PDF points; undo moves it back.
-    MoveObject {
-        page_index: usize,
-        object_index: usize,
-        dx: f64,
-        dy: f64,
-    },
     DocumentSnapshot {
         before_bytes: Vec<u8>,
         after_bytes: Vec<u8>,
@@ -348,6 +341,14 @@ pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, 
         .get_object(object_index)
         .filter(|o| o.is_text())
         .ok_or_else(|| "Text object not found on page".to_string())?;
+    let look = Look::of(&page)?;
+    let mut changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
+    // The page may offer the old text to screen readers and for copying.
+    if obj.remove_text_alternatives() {
+        for other in (0..page.count_objects()).filter_map(|i| page.get_object(i)) {
+            other.remove_text_alternatives();
+        }
+    }
     let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !c.is_control()).count();
     let missing = obj.font().map(|f| f.missing(new_text)).unwrap_or_default();
     // Fonts made of drawings (Type 3) have no outlines to look at; then not even the letters
@@ -364,11 +365,19 @@ pub fn edit_text_run(doc: &PdfDocument, page_index: usize, object_index: usize, 
     };
     commit(&page)?;
     drop(page);
+    check_look(doc, page_index, object_index, &look, &mut changed)?;
     let missing = missing_chars(doc, page_index, object_index, new_text);
     if !missing.is_empty() {
         return Err(format!("this text's font has no {}", list_chars(&missing)));
     }
     Ok(edit)
+}
+
+/// An error if anything but the object at `object_index` looks different now.
+fn check_look(doc: &PdfDocument, page_index: usize, object_index: usize, look: &Look, changed: &mut Vec<RectF>) -> Result<(), String> {
+    let page = doc.load_page(page_index)?;
+    changed.extend(page.get_object(object_index).and_then(|o| o.get_bounds()));
+    if look.is_kept(&page, changed)? { Ok(()) } else { Err(UNSAFE_TO_REWRITE.to_string()) }
 }
 
 /// `s` with each character once.
@@ -395,6 +404,9 @@ fn replace_run(doc: &PdfDocument, page: &PdfPage, object_index: usize, old: PdfP
     if let Some((r, g, b, a)) = old.fill_color() {
         new.set_fill_color(r, g, b, a);
     }
+    if old.text_mode() > 0 {
+        new.set_text_mode(old.text_mode()); // outlined, or invisible as over a scan
+    }
     if !page.insert_object_at(&new, object_index) {
         new.destroy();
         return Err("Failed to insert object into page".to_string());
@@ -406,12 +418,17 @@ fn replace_run(doc: &PdfDocument, page: &PdfPage, object_index: usize, old: PdfP
     Ok(())
 }
 
-/// Translates a page object by (dx, dy) PDF points and regenerates the content stream.
+/// Translates a page object by (dx, dy) PDF points and regenerates the content stream. As with
+/// `edit_text_run`, callers must keep a copy of the document to undo this.
 pub fn move_page_object(doc: &PdfDocument, page_index: usize, object_index: usize, dx: f64, dy: f64) -> Result<(), String> {
     let page = doc.load_page(page_index)?;
     let obj = page.get_object(object_index).ok_or_else(|| "Object not found on page".to_string())?;
+    let look = Look::of(&page)?;
+    let mut changed: Vec<RectF> = obj.get_bounds().into_iter().collect();
     obj.transform(1.0, 0.0, 0.0, 1.0, dx, dy);
-    commit(&page).map(|_| ())
+    commit(&page)?;
+    drop(page);
+    check_look(doc, page_index, object_index, &look, &mut changed)
 }
 
 /// Closes a standard font handle when dropped.
@@ -656,18 +673,73 @@ pub struct Redaction {
     pub bytes: Vec<u8>,
     /// Pages that still show an image (or a group of objects) redacted here.
     pub also_on: Vec<usize>,
+    /// The page has become one picture, because PDFium couldn't write the rest of it back intact.
+    pub as_picture: bool,
 }
+
+/// How a page's own content looks, to notice when PDFium can't write it back faithfully. (It
+/// loses some rarer features: inline images, gradients, patterns, masks, text used as a clip.)
+struct Look {
+    px: Vec<u8>,
+    w: i32,
+    h: i32,
+}
+
+impl Look {
+    fn of(page: &PdfPage) -> Result<Look, String> {
+        const LONG_SIDE: f64 = 1000.0;
+        let (w, h) = page.dimensions();
+        let scale = LONG_SIDE / w.max(h).max(1.0);
+        let (w, h) = (((w * scale) as i32).max(1), ((h * scale) as i32).max(1));
+        let mut px = vec![0u8; w as usize * h as usize * 4];
+        page.render_content(&mut px, w, h, 0)?;
+        Ok(Look { px, w, h })
+    }
+
+    /// True if `page` looks the same as before, apart from the areas in `changed`.
+    fn is_kept(&self, page: &PdfPage, changed: &[RectF]) -> Result<bool, String> {
+        const VISIBLE: u8 = 24;
+        const ENOUGH: usize = 8;
+        const MARGIN: i32 = 3;
+        let now = Look::of(page)?;
+        if (now.w, now.h) != (self.w, self.h) {
+            return Ok(false);
+        }
+        let mut same: Vec<bool> = self.px.chunks_exact(4).zip(now.px.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= VISIBLE)).collect();
+        for r in changed {
+            let Some((x0, y0, x1, y1)) = device_box(page, r, self.w, self.h, 0) else { continue };
+            for y in (y0 - MARGIN).max(0)..(y1 + MARGIN).min(self.h) {
+                let row = (y * self.w) as usize;
+                let (from, to) = ((x0 - MARGIN).clamp(0, self.w) as usize, (x1 + MARGIN).clamp(0, self.w) as usize);
+                same[row + from..row + to.max(from)].fill(true);
+            }
+        }
+        Ok(same.iter().filter(|s| !**s).count() < ENOUGH)
+    }
+}
+
+/// `rect` in pixels of a page drawn at `w`×`h` and turned by `rotate`: left, top, right, bottom.
+fn device_box(page: &PdfPage, rect: &RectF, w: i32, h: i32, rotate: i32) -> Option<(i32, i32, i32, i32)> {
+    let r = rect.normalized();
+    let (ax, ay) = page.page_to_device(0, 0, w, h, rotate, r.left as f64, r.bottom as f64)?;
+    let (bx, by) = page.page_to_device(0, 0, w, h, rotate, r.right as f64, r.top as f64)?;
+    Some((ax.min(bx), ay.min(by), ax.max(bx) + 1, ay.max(by) + 1))
+}
+
+const UNSAFE_TO_REWRITE: &str = "this page uses features that would look different afterwards";
 
 /// Redacts `rect` on a page.
 ///
-/// - Image objects: the pixels inside `rect` are blacked out. (A soft mask is dropped when the
-///   decoded image has no alpha.)
+/// - Image objects: the pixels inside `rect` are blacked out.
 /// - Text objects intersecting `rect` are removed *entirely* — PDFium cannot
 ///   split a text run, so characters outside `rect` in the same run go too.
-/// - Path and other objects (shadings, form XObjects) intersecting `rect` are removed entirely.
+/// - Other objects intersecting `rect` are removed entirely, except for lines and boxes that
+///   reach beyond it, such as table borders and backgrounds.
+/// - If that changes how the page looks outside `rect`, it becomes a picture instead, with `rect`
+///   blacked out (or whited out) and nothing behind it.
 /// - Annotations and form fields whose rect intersects `rect` are removed, along with their
 ///   values and comments.
-/// - Copies the page view doesn't show go too; see `PdfFile::scrub_redacted`.
+/// - Copies the page view doesn't show go too; see `PdfFile::traces`.
 ///
 /// `before` is the document as saved just now, and `open` opens such bytes. If `blackline` is
 /// true, an opaque black rectangle is drawn over `rect`. An error can leave `doc` partly changed,
@@ -681,72 +753,132 @@ pub fn redact(
     rect: RectF,
     blackline: bool,
 ) -> Result<Redaction, String> {
+    let rect = rect.normalized();
+    let plain = |bytes: Vec<u8>| -> Result<(PdfFile, Option<PdfFile>), String> {
+        let file = PdfFile::parse(bytes)?;
+        if !file.is_protected() {
+            return Ok((file, None));
+        }
+        // The content of a protected file can only be read in an unprotected copy. Both are saved
+        // from the same, unchanged document, so that they correspond.
+        let saved = open(file.into_bytes())?;
+        Ok((PdfFile::parse(saved.save_unprotected()?)?, Some(PdfFile::parse(saved.save_to_bytes()?)?)))
+    };
+    let (old, _) = plain(before.to_vec())?;
+
     let page = doc.load_page(page_index)?;
+    let look = Look::of(&page)?;
     if let Some(f) = form {
         f.on_after_load_page(&page);
     }
-    let affected = redact_page(doc, form, &page, rect, blackline);
+    let changed = redact_page(doc, form, &page, rect, blackline);
     if let Some(f) = form {
         f.on_before_close_page(&page);
     }
     drop(page);
-    if affected? == 0 && !blackline {
+    let mut changed = changed?;
+    if changed.is_empty() && !blackline {
         return Err("there is nothing to remove there".to_string());
     }
+    changed.push(rect);
 
-    let file = PdfFile::parse(doc.save_to_bytes()?)?;
-    let removed = file.removed_xobjects(&PdfFile::parse(before.to_vec())?, page_index);
-    let listed_on = file.pages_using(&removed);
-    let clean = open(file.scrub_redacted(page_index))?;
-    // Pages often share one list of images. Writing a page anew leaves only what it draws.
-    for i in listed_on {
-        rewrite_page(&clean, i)?;
+    let as_picture = !look.is_kept(&doc.load_page(page_index)?, &changed)?;
+    let (mut file, mut original) = plain(doc.save_to_bytes()?)?;
+    let mut leftovers = file.leftovers(&old, page_index);
+    // Decided before the page becomes a picture: after that, it has lost all its images.
+    let also_on = std::mem::take(&mut leftovers.also_on);
+    if as_picture {
+        flatten(doc, &open(before.to_vec())?, page_index, rect, blackline)?;
+        (file, original) = plain(doc.save_to_bytes()?)?;
+        leftovers = file.leftovers(&old, page_index);
     }
+
+    let clean = open(file.scrub_redacted(page_index, &leftovers, original)?)?;
     let mut file = PdfFile::parse(clean.save_to_bytes()?)?;
-    let also_on = file.pages_using(&removed);
-    if also_on.is_empty() && !file.present(&removed).is_empty() {
-        // Only an unused list mentions it now.
-        let clean = open(file.forget(&removed))?;
+    let left = file.pictures_left(&leftovers.gone);
+    if !left.is_empty() {
+        // Something other than a list of resources mentions it.
+        let clean = open(file.forget(&left))?;
         file = PdfFile::parse(clean.save_to_bytes()?)?;
-        if !file.present(&removed).is_empty() {
+        if !file.pictures_left(&left).is_empty() {
             return Err("a hidden copy of this content can't be removed".to_string());
         }
     }
-    Ok(Redaction { bytes: file.into_bytes(), also_on })
+    Ok(Redaction { bytes: file.into_bytes(), also_on, as_picture })
 }
 
-/// Makes PDFium write a page's content again, with only the resources it uses.
-fn rewrite_page(doc: &PdfDocument, page_index: usize) -> Result<(), String> {
-    let page = doc.load_page(page_index)?;
-    if let Some(obj) = page.get_object(0) {
-        obj.transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0); // marks it as changed
-        return commit(&page).map(|_| ());
+/// Replaces everything on a page by a picture of it in `source`, with `rect` painted over.
+fn flatten(doc: &PdfDocument, source: &PdfDocument, page_index: usize, rect: RectF, blackline: bool) -> Result<(), String> {
+    const DPI: f64 = 200.0;
+    const MOST_PIXELS: f64 = 30e6;
+    let original = source.load_page(page_index)?;
+    // Drawn without the page's own rotation, which stays in force.
+    let turn = (4 - original.rotation()).rem_euclid(4);
+    let (mut w, mut h) = original.dimensions();
+    if turn % 2 == 1 {
+        std::mem::swap(&mut w, &mut h);
     }
-    add_path(doc, &page, &[&[(0.0, 0.0), (1.0, 0.0)]], false, PathStyle::Fill { rgba: (0, 0, 0, 0) })?;
-    commit(&page)?;
-    drop(page);
-    remove_page_object(doc, page_index, 0)
+    let scale = (DPI / 72.0).min((MOST_PIXELS / (w * h).max(1.0)).sqrt());
+    let (w, h) = (((w * scale).round() as i32).max(1), ((h * scale).round() as i32).max(1));
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    original.render_content(&mut px, w, h, turn)?;
+    let (x0, y0, x1, y1) = device_box(&original, &rect, w, h, turn).ok_or("this page has no usable size")?;
+    for y in (y0 - 1).max(0)..(y1 + 1).min(h) {
+        for x in (x0 - 1).max(0)..(x1 + 1).min(w) {
+            px[(y as usize * w as usize + x as usize) * 4..][..3].fill(if blackline { 0 } else { 0xFF });
+        }
+    }
+
+    let page = doc.load_page(page_index)?;
+    for i in (0..page.count_objects()).rev() {
+        let obj = page.get_object(i).ok_or("something on this page can't be removed")?;
+        if !page.remove_object(&obj) {
+            return Err("something on this page can't be removed".to_string());
+        }
+        obj.destroy();
+    }
+    let mut bitmap = PdfBitmap::new(doc, w, h, false).ok_or("there isn't enough memory for a picture of this page")?;
+    let (stride, bpp) = (bitmap.stride() as usize, bitmap.bytes_per_pixel());
+    for (to, from) in bitmap.pixels_mut().chunks_exact_mut(stride.max(1)).zip(px.chunks_exact(w as usize * 4)) {
+        for (to, from) in to.chunks_exact_mut(bpp.max(1)).zip(from.chunks_exact(4)) {
+            to[..3].copy_from_slice(&from[..3]);
+        }
+    }
+    let corner = |x, y| page.device_to_page(0, 0, w, h, turn, x, y).ok_or("this page has no usable size");
+    let ((left, bottom), (right, top)) = (corner(0, h)?, corner(w, 0)?);
+    let image = doc.create_image_object().ok_or("Failed to create image object")?;
+    if !image.set_image_bitmap(&mut [page.raw], bitmap.raw) {
+        image.destroy();
+        return Err("Failed to set image bitmap on object".to_string());
+    }
+    image.set_image_matrix(right - left, 0.0, 0.0, top - bottom, left, bottom);
+    insert_owned(&page, image)?;
+    commit(&page).map(|_| ())
 }
 
-fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rect: RectF, blackline: bool) -> Result<usize, String> {
-    let rect = rect.normalized();
-    let mut affected = 0;
+/// Returns the areas in which something was removed or changed.
+fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rect: RectF, blackline: bool) -> Result<Vec<RectF>, String> {
+    let mut changed = Vec::new();
     let mut had_alternatives = false;
 
     for i in (0..page.count_objects()).rev() {
         let Some(obj) = page.get_object(i) else { continue };
-        if !obj.get_bounds().is_some_and(|b| b.intersects(&rect)) {
+        let Some(bounds) = obj.get_bounds().filter(|b| b.intersects(&rect)) else { continue };
+        let inside = rect.left <= bounds.left && bounds.right <= rect.right && rect.bottom <= bounds.bottom && bounds.top <= rect.top;
+        if !inside && obj.is_plain_box() {
             continue;
         }
         had_alternatives |= obj.remove_text_alternatives();
+        // Text goes as a whole; anything else must not be missed outside the box.
+        changed.push(if obj.is_text() { bounds } else { rect });
         if obj.get_type() == FPDF_PAGEOBJ_IMAGE && redact_image(doc, page, &obj, &rect) {
-            affected += 1;
-        } else if page.remove_object(&obj) {
-            obj.destroy();
-            affected += 1;
-        } else {
+            obj.remove_marks();
+            continue;
+        }
+        if !page.remove_object(&obj) {
             return Err("something there can't be removed".to_string());
         }
+        obj.destroy();
     }
     if had_alternatives {
         // The hidden text can cover neighbours that stay on the page as well.
@@ -763,14 +895,14 @@ fn redact_page(doc: &PdfDocument, form: Option<&PdfFormEnv>, page: &PdfPage, rec
             f.clear_field(page, i);
         }
         page.redact_annot(i)?;
-        affected += 1;
+        changed.push(rect);
     }
 
     if blackline {
         add_path(doc, page, &[&rect_polyline(rect)], true, PathStyle::Fill { rgba: (0, 0, 0, 0xFF) })?;
     }
     commit(page)?;
-    Ok(affected)
+    Ok(changed)
 }
 
 /// Removes a page object by index and regenerates the content stream.

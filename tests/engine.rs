@@ -105,6 +105,8 @@ fn engine_end_to_end() {
     encrypted_snapshots_reopen(&lib);
     form_typing_and_clipboard(&lib);
     redaction_leaves_nothing_readable(&lib);
+    redaction_keeps_everything_else(&lib);
+    edits_never_damage_the_page(&lib);
     form_redaction_leaves_no_value(&lib);
     text_edits_stay_visible(&lib);
     typed_text_is_never_garbled(&lib);
@@ -432,91 +434,11 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Just enough of zlib to read back what PDFium wrote. Returns what it could decode.
+/// Decompresses what PDFium wrote; nothing if it isn't compressed.
 fn inflate(data: &[u8]) -> Vec<u8> {
-    fn go(data: &[u8], out: &mut Vec<u8>) -> Option<()> {
-        struct Bits<'a>(&'a [u8], usize);
-        impl Bits<'_> {
-            fn take(&mut self, n: usize) -> Option<usize> {
-                let mut v = 0;
-                for i in 0..n {
-                    v |= ((*self.0.get(self.1 / 8)? as usize >> (self.1 % 8)) & 1) << i;
-                    self.1 += 1;
-                }
-                Some(v)
-            }
-            fn symbol(&mut self, lengths: &[usize]) -> Option<usize> {
-                let (mut code, mut first) = (0, 0);
-                for len in 1..=15 {
-                    code |= self.take(1)?;
-                    let count = lengths.iter().filter(|&&l| l == len).count();
-                    if code < first + count {
-                        return lengths.iter().enumerate().filter(|(_, &l)| l == len).nth(code - first).map(|(i, _)| i);
-                    }
-                    first = (first + count) << 1;
-                    code <<= 1;
-                }
-                None
-            }
-        }
-        let mut b = Bits(data.get(2..)?, 0);
-        loop {
-            let last = b.take(1)? == 1;
-            let (lit, dist) = match b.take(2)? {
-                0 => {
-                    b.1 = b.1.div_ceil(8) * 8;
-                    let n = b.take(16)?;
-                    b.take(16)?;
-                    for _ in 0..n {
-                        out.push(b.take(8)? as u8);
-                    }
-                    if last { return Some(()) }
-                    continue;
-                }
-                1 => ((0..288).map(|i| match i { 0..=143 => 8, 144..=255 => 9, 256..=279 => 7, _ => 8 }).collect(), vec![5; 30]),
-                2 => {
-                    let (nl, nd, nc) = (b.take(5)? + 257, b.take(5)? + 1, b.take(4)? + 4);
-                    let mut cl = [0; 19];
-                    for &i in &[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15][..nc] {
-                        cl[i] = b.take(3)?;
-                    }
-                    let mut l: Vec<usize> = Vec::new();
-                    while l.len() < nl + nd {
-                        let (v, n) = match b.symbol(&cl)? {
-                            16 => (*l.last()?, 3 + b.take(2)?),
-                            17 => (0, 3 + b.take(3)?),
-                            18 => (0, 11 + b.take(7)?),
-                            v => (v, 1),
-                        };
-                        l.extend(std::iter::repeat_n(v, n));
-                    }
-                    (l[..nl].to_vec(), l[nl..nl + nd].to_vec())
-                }
-                _ => return None,
-            };
-            loop {
-                match b.symbol(&lit)? {
-                    256 => break,
-                    c @ 0..=255 => out.push(c as u8),
-                    s => {
-                        const LEN: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-                        const DIST: [usize; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-                        let n = *LEN.get(s - 257)? + b.take(if (265..285).contains(&s) { (s - 261) / 4 } else { 0 })?;
-                        let d = b.symbol(&dist)?;
-                        let back = *DIST.get(d)? + b.take(if d < 4 { 0 } else { d / 2 - 1 })?;
-                        for _ in 0..n {
-                            out.push(*out.get(out.len().checked_sub(back)?)?);
-                        }
-                    }
-                }
-            }
-            if last { return Some(()) }
-        }
-    }
-    let mut out = Vec::new();
-    let _ = go(data, &mut out);
-    out
+    zpdf::inflate::inflate(data, 1 << 30).unwrap_or_default()
 }
+
 
 /// Each fixture hides the word SECRET in another place a redaction has to reach: field values,
 /// appearances, signatures, thumbnails, hidden text, lists shared between pages.
@@ -550,6 +472,77 @@ fn redaction_leaves_nothing_readable(lib: &PdfiumLibrary) {
         }
     }
     assert!(leaks.is_empty(), "still readable:\n{}", leaks.join("\n"));
+}
+
+/// Pixels that clearly differ, except in `area` (page coordinates of a page at 1px per point).
+fn differing(a: &(Vec<u8>, i32, i32), b: &(Vec<u8>, i32, i32), area: Option<RectF>) -> usize {
+    let (w, h) = (a.1, a.2);
+    assert_eq!((w, h), (b.1, b.2));
+    let differs = |k: &i32| {
+        let (x, y) = ((k % w) as f32, (h - 1 - k / w) as f32);
+        let k = (*k * 4) as usize;
+        !area.is_some_and(|r| x > r.left - 3.0 && x < r.right + 3.0 && y > r.bottom - 3.0 && y < r.top + 3.0) && (0..3).any(|c| a.0[k + c].abs_diff(b.0[k + c]) > 60)
+    };
+    (0..w * h).filter(differs).count()
+}
+
+/// Pages with features PDFium can't write back, and secrets in resources that several pages
+/// share: nothing may be readable, and everything outside the box has to look as before.
+/// (Hand-made files; in most, page 2 lists the resources of page 1 without drawing them.)
+fn redaction_keeps_everything_else(lib: &PdfiumLibrary) {
+    let area = RectF { left: 140.0, right: 360.0, bottom: 610.0, top: 660.0 };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(fixture("rewrite")).expect("fixtures").map(|e| e.expect("entry").path()).collect();
+    files.sort();
+    assert!(files.len() > 15);
+    let mut problems = Vec::new();
+    for path in &files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let password = name.starts_with("enc_").then_some("test");
+        let target = if name.ends_with("_p2") { 2 } else { 0 };
+        let doc = lib.open_document(path, password).expect("open");
+        let looks = |d: &PdfDocument| (0..d.page_count()).map(|i| render(&d.load_page(i).expect("page"))).collect::<Vec<_>>();
+        let old = looks(&doc);
+        let before = doc.save_to_bytes().expect("save");
+        let form = doc.init_form_env();
+        let open = |b| lib.open_document_from_bytes(b, password);
+        let r = redact(&doc, form.as_ref(), &before, &open, target, area, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let clean = open(r.bytes).expect("reopen");
+        assert_eq!(lib.open_document_from_bytes(clean.save_to_bytes().expect("save"), None).is_err(), password.is_some(), "{name}: stays protected");
+        if find(&readable(&clean.save_unprotected().expect("save")), b"SECRET").is_some() {
+            problems.push(format!("{name}: still readable"));
+        }
+        if !r.also_on.is_empty() {
+            problems.push(format!("{name}: wrongly says it is also on {:?}", r.also_on));
+        }
+        for (i, (a, b)) in old.iter().zip(&looks(&clean)).enumerate() {
+            // A page that became a picture has slightly different edges, and patterns shift a little.
+            let most = if i == target && r.as_picture { a.0.len() / 4 / 50 } else { 0 };
+            let n = differing(a, b, (i == target).then_some(area));
+            if n > most {
+                problems.push(format!("{name}: {n} pixels of page {} changed", i + 1));
+            }
+        }
+        let rewritable = !["d_", "f_", "k_", "a_pattern"].iter().any(|p| name.starts_with(p));
+        assert_eq!(r.as_picture, !rewritable, "{name}: becomes a picture only if it has to");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A text edit on a page PDFium can't write back is refused; one that only adds something isn't.
+fn edits_never_damage_the_page(lib: &PdfiumLibrary) {
+    for name in ["d_inline", "d_sh", "d_tiling", "d_tr7", "d_cmyk"] {
+        let doc = lib.open_document(&fixture(&format!("rewrite/{name}.pdf")), None).expect("open");
+        let look = || render(&doc.load_page(0).expect("page"));
+        let old = look();
+        let stamp = zpdf::editor::insert_stamp_checkmark(&doc, 0, 100.0, 100.0, 20.0).expect("stamp");
+        let area = RectF { left: 85.0, right: 115.0, bottom: 85.0, top: 115.0 };
+        assert_eq!(differing(&old, &look(), Some(area)), 0, "{name}: a stamp leaves the rest alone");
+        zpdf::editor::remove_page_object(&doc, 0, stamp).expect("undo");
+        assert_eq!(differing(&old, &look(), None), 0, "{name}: and so does taking it off");
+        let (index, text, _) = hit_test_text_object(&doc.load_page(0).expect("page"), 55.0, 755.0, 6.0).expect("text");
+        let refused = edit_text_run(&doc, 0, index, &text, "help").expect_err(name);
+        assert!(refused.contains("look different"), "{name}: {refused}");
+    }
 }
 
 /// The value of a redacted field must be gone from the file, wherever it was stored.
@@ -607,6 +600,9 @@ fn text_edits_stay_visible(lib: &PdfiumLibrary) {
     }
     // Words set apart by position only: the font has no space to type.
     assert_eq!(edit("nospace", "Hello worl").1, TextEdit::SimilarFont);
+    // The page says how the text reads; that has to follow the edit.
+    assert_eq!(edit("actualtext", "Hexxo").1, TextEdit::KeptFont);
+    assert!(!page_text(&edit("actualtext", "Hel").0, 0).contains("Hello"));
     // "fi" is a single shape here, so a lone f or i can't be shown with this font.
     assert_eq!(edit("ligature", "ofice").1, TextEdit::SimilarFont);
 }
