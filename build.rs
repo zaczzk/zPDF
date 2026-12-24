@@ -125,9 +125,10 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 }
 
 fn find_on_path(tool: &str) -> Option<PathBuf> {
-    let exe = format!("{tool}.exe");
+    // Without the extension too, for cross-building on Linux and macOS.
+    let names = [format!("{tool}.exe"), tool.to_string()];
     env::split_paths(&env::var_os("PATH")?)
-        .map(|dir| dir.join(&exe))
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| p.is_file())
 }
 

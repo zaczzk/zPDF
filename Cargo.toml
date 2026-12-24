@@ -1,11 +1,11 @@
 [package]
 name = "zpdf"
-version = "1.1.7"
+version = "1.2.0"
 edition = "2021"
 authors = ["zaczzk"]
 description = "Fast, tiny, zero-dependency native Rust PDF viewer & editor for Windows"
 repository = "https://github.com/zaczzk/zPDF"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 # Strictly ZERO external dependencies.

@@ -6,6 +6,8 @@ use super::theme::Theme;
 use super::toolbar::Button;
 use super::win32::*;
 use crate::editor::UndoManager;
+use super::disk::Stamp;
+use super::recovery::{Origin, Recovery};
 use crate::pdfium::{LinkTarget, OutlineItem, PdfDocument, PdfFormEnv, PdfPage, PdfiumLibrary, RectF};
 use std::path::PathBuf;
 use std::ptr;
@@ -17,11 +19,13 @@ pub const TIMER_RENDER: usize = 2;
 pub const TIMER_SCROLL: usize = 3;
 pub const TIMER_SEARCH: usize = 4;
 pub const TIMER_TOOLTIP: usize = 5;
+pub const TIMER_RECOVERY: usize = 6;
+pub const TIMER_DRAG: usize = 7;
 
 pub const ID_EDITOR: usize = 1001;
 pub const ID_SEARCH: usize = 1002;
 pub const ID_GOTO: usize = 1003;
-pub const ID_PASSWORD: usize = 1004;
+pub const ID_PROMPT: usize = 1004;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -94,6 +98,8 @@ pub enum Drag {
     MoveText { page: usize, object: usize, bounds: RectF, from: (f64, f64), to: (f64, f64), down: (i32, i32), moved: bool },
     /// A press that PDFium's form layer consumed; the release goes there too.
     Form { page: usize },
+    /// A page thumbnail; with movement it reorders the page. `y` is the pointer.
+    Thumb { page: usize, down: (i32, i32), y: i32, moved: bool },
 }
 
 pub struct ImageGizmo {
@@ -141,10 +147,44 @@ pub enum SidebarTab {
     Outline,
 }
 
-pub struct PasswordPrompt {
-    pub path: PathBuf,
+/// A document about to be opened.
+#[derive(Clone)]
+pub enum OpenSource {
+    File(PathBuf),
+    /// A recovery copy already adopted by this session, and where the original lives.
+    Recovered { copy: PathBuf, origin: Origin },
+}
+
+impl OpenSource {
+    /// Where the user thinks the document is.
+    pub fn shown_path(&self) -> Option<&PathBuf> {
+        match self {
+            OpenSource::File(p) => Some(p),
+            OpenSource::Recovered { origin, .. } => origin.path.as_ref(),
+        }
+    }
+}
+
+/// What the text typed into the prompt card is for.
+#[derive(Clone)]
+pub enum PromptKind {
+    OpenPassword(OpenSource),
+    /// Password of a PDF whose pages go in before page `at`.
+    InsertPassword { path: PathBuf, at: usize },
+    ExtractPages,
+}
+
+impl PromptKind {
+    pub fn is_password(&self) -> bool {
+        !matches!(self, PromptKind::ExtractPages)
+    }
+}
+
+/// The modal card with one text box.
+pub struct Prompt {
+    pub kind: PromptKind,
     pub edit: HWND,
-    pub wrong: bool,
+    pub error: String,
     pub card: RECT,
     pub ok: RECT,
     pub cancel: RECT,
@@ -235,8 +275,8 @@ pub enum Hot {
     TabPages,
     TabOutline,
     OutlineRow(usize),
-    PasswordOk,
-    PasswordCancel,
+    PromptOk,
+    PromptCancel,
 }
 
 pub struct Doc {
@@ -251,13 +291,41 @@ pub struct Doc {
     pub form_dirty: bool,
     /// Page whose form field currently has keyboard focus.
     pub form_focus: Option<usize>,
+    /// `PdfFormEnv::changes` when it was last looked at.
+    pub form_seen: u64,
+    /// Goes up with every form entry; with the history id it identifies the document's state.
+    pub form_rev: u64,
+    /// Form entries that no undo snapshot contains.
+    pub form_unrecorded: bool,
+    /// Kept so undo snapshots, which are encrypted like the document, can be reopened.
+    pub password: Option<String>,
+    /// The file as it was when it was read or last written.
+    pub stamp: Option<Stamp>,
+    /// Digitally signed, and the user hasn't yet been told that saving breaks the signature.
+    pub warn_signed: bool,
 }
 
 impl Doc {
-    pub fn new(pdf: PdfDocument, path: Option<PathBuf>) -> Self {
+    pub fn new(pdf: PdfDocument, path: Option<PathBuf>, stamp: Option<Stamp>, password: Option<String>) -> Self {
         let form = pdf.init_form_env();
         let outline = pdf.outline();
-        Doc { pages: PageCache::new(), form, pdf, path, outline, history: UndoManager::new(), form_dirty: false, form_focus: None }
+        let warn_signed = pdf.signature_count() > 0;
+        Doc {
+            pages: PageCache::new(),
+            form,
+            pdf,
+            path,
+            outline,
+            history: UndoManager::new(),
+            form_dirty: false,
+            form_focus: None,
+            form_seen: 0,
+            form_rev: 0,
+            form_unrecorded: false,
+            password,
+            stamp,
+            warn_signed,
+        }
     }
 
     pub fn page(&mut self, idx: usize) -> Option<&PdfPage> {
@@ -272,6 +340,34 @@ impl Doc {
 
     pub fn page_count(&self) -> usize {
         self.pdf.page_count()
+    }
+
+    /// Identifies the current content; changes with every edit, undo, redo and form entry.
+    pub fn state(&self) -> (u64, u64) {
+        (self.history.current_id(), self.form_rev)
+    }
+
+    pub fn origin(&self) -> Origin {
+        Origin { path: self.path.clone(), stamp: self.stamp }
+    }
+
+    /// Records that form content changed.
+    pub fn form_changed(&mut self) {
+        self.form_dirty = true;
+        self.form_unrecorded = true;
+        self.form_rev += 1;
+    }
+
+    /// Picks up changes PDFium made to field values since the last look (ticked boxes, choices,
+    /// text committed when a field loses focus). Returns true if there were any.
+    pub fn sync_form(&mut self) -> bool {
+        let now = self.form.as_ref().map_or(0, |f| f.changes());
+        let changed = now != self.form_seen;
+        self.form_seen = now;
+        if changed {
+            self.form_changed();
+        }
+        changed
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -322,6 +418,8 @@ pub struct App {
     pub scroll_x: i32,
     pub scroll_y: i32,
     pub target_y: f64,
+    /// Page last gone to on purpose; see `current_page`.
+    pub went_to: Option<usize>,
     pub sidebar_scroll: i32,
     pub thumb_slots: Vec<RECT>,
     /// While set, painting uses stretched previews instead of rendering tiles synchronously.
@@ -355,10 +453,15 @@ pub struct App {
     pub outline_rows: Vec<RECT>,
     pub tab_pages: RECT,
     pub tab_outline: RECT,
-    pub password: Option<PasswordPrompt>,
+    pub prompt: Option<Prompt>,
+    pub recovery: Recovery,
+    /// The keyboard-shortcuts card is showing.
+    pub help: bool,
 
     // Chrome
     pub buttons: Vec<Button>,
+    /// There is room for the name next to the icon.
+    pub show_brand: bool,
     pub page_box: RECT,
     pub welcome_open: RECT,
     pub recent: Vec<PathBuf>,
@@ -399,6 +502,7 @@ impl App {
             scroll_x: 0,
             scroll_y: 0,
             target_y: 0.0,
+            went_to: None,
             sidebar_scroll: 0,
             thumb_slots: Vec::new(),
             interacting_until: None,
@@ -426,8 +530,11 @@ impl App {
             outline_rows: Vec::new(),
             tab_pages: RECT::default(),
             tab_outline: RECT::default(),
-            password: None,
+            prompt: None,
+            recovery: Recovery::new(),
+            help: false,
             buttons: Vec::new(),
+            show_brand: true,
             page_box: RECT::default(),
             welcome_open: RECT::default(),
             recent: super::settings::recent_files(),
@@ -480,8 +587,11 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
-        self.toast = Some((msg.into(), kind));
-        self.timer(TIMER_TOAST, if kind == ToastKind::Error { 4000 } else { 1800 });
+        let msg = msg.into();
+        // Longer messages stay long enough to read.
+        let msg_ms = msg.chars().count() as u32 * 55;
+        self.toast = Some((msg, kind));
+        self.timer(TIMER_TOAST, if kind == ToastKind::Error { 5000 } else { 1800.max(msg_ms) });
         self.invalidate();
     }
 
@@ -498,12 +608,9 @@ impl App {
     pub fn page_changed(&mut self, page: usize) {
         self.cache.invalidate_page(page);
         self.sel_text = None;
+        self.blur_form();
         if let Some(d) = &mut self.doc {
             d.pages.forget(d.form.as_ref(), page);
-            // Closing the page handle drops PDFium's field focus on it.
-            if d.form_focus == Some(page) {
-                d.form_focus = None;
-            }
         }
         self.update_title();
         self.invalidate();
@@ -515,9 +622,9 @@ impl App {
         self.cache.clear();
         self.sel_text = None;
         self.selection.clear();
+        self.blur_form();
         if let Some(d) = &mut self.doc {
             d.pages.clear(d.form.as_ref());
-            d.form_focus = None;
             d.outline = d.pdf.outline();
         }
         self.relayout();
@@ -526,6 +633,23 @@ impl App {
         }
         self.update_title();
         self.invalidate();
+    }
+
+    /// Takes keyboard focus from the form field that has it. PDFium stores what was typed only at
+    /// that moment, so this has to happen before saving, closing or dropping the field's page.
+    pub fn blur_form(&mut self) {
+        let Some(d) = &mut self.doc else { return };
+        if let Some(page) = d.form_focus.take() {
+            if let Some(f) = &d.form {
+                f.kill_focus();
+            }
+            // Dirty since the first keystroke; this only picks up the committed value.
+            if d.sync_form() {
+                self.update_title();
+            }
+            self.cache.invalidate_page(page);
+            self.invalidate();
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -556,7 +680,7 @@ impl Drop for App {
         }
         // Close the document (and its pages/forms) before the PDFium library handle goes away.
         self.sel_text = None;
-        if let Some(p) = self.password.take() {
+        if let Some(p) = self.prompt.take() {
             unsafe { DestroyWindow(p.edit) };
         }
         self.doc = None;

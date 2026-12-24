@@ -1,0 +1,76 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 30 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [10 0 R] /StructParents 0 >>
+endobj
+4 0 obj
+<<  /Length 104 >>
+stream
+/P << /MCID 0 >> BDC BT /F1 12 Tf 160 630 Td (BODYSECRET) Tj ET EMC BT /F1 12 Tf 50 750 Td (hello) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+10 0 obj
+<< /Type /Annot /Subtype /Stamp /Rect [150 620 350 650] /Contents (CONTSECRET) /AP << /N 20 0 R >> /P 3 0 R /StructParent 1 >>
+endobj
+20 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 30] /Resources << /Font << /Helv 5 0 R >> >> /Length 51 >>
+stream
+/Tx BMC BT /Helv 12 Tf 2 10 Td (APSECRET) Tj ET EMC
+endstream
+endobj
+30 0 obj
+<< /Type /StructTreeRoot /K [31 0 R 32 0 R] >>
+endobj
+31 0 obj
+<< /Type /StructElem /S /P /P 30 0 R /Pg 3 0 R /K 0 /ActualText (ACTUALSECRET) >>
+endobj
+32 0 obj
+<< /Type /StructElem /S /Annot /P 30 0 R /Pg 3 0 R /K << /Type /OBJR /Obj 10 0 R >> /Alt (ALTSECRET) >>
+endobj
+xref
+0 33
+0000000000 65535 f 
+0000000009 00000 n 
+0000000110 00000 n 
+0000000167 00000 n 
+0000000327 00000 n 
+0000000483 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000580 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000723 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000915 00000 n 
+0000000978 00000 n 
+0000001076 00000 n 
+trailer << /Size 33 /Root 1 0 R >>
+startxref
+1196
+%%EOF

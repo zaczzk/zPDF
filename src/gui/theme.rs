@@ -92,6 +92,13 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    /// `name` may be an ordinal instead of a pointer.
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
 fn system_prefers_dark() -> bool {
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const RRF_RT_REG_DWORD: u32 = 0x10;
@@ -156,6 +163,23 @@ pub fn current() -> Theme {
         DARK
     } else {
         LIGHT
+    }
+}
+
+/// Lets the app's popup menus follow the Windows dark mode. Windows has no public call for this;
+/// uxtheme's ordinal 135 (AllowDarkModeForApp, later SetPreferredAppMode; 1 = "allow dark" in
+/// both) has been there since Windows 10 1809, the oldest version zPDF supports. If it is ever
+/// missing, menus are simply light.
+pub fn allow_dark_menus() {
+    unsafe {
+        let module = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let set_mode = GetProcAddress(module, 135 as *const u8);
+        if !set_mode.is_null() {
+            std::mem::transmute::<*mut c_void, unsafe extern "system" fn(i32) -> i32>(set_mode)(1);
+        }
     }
 }
 

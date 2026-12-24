@@ -1,0 +1,156 @@
+name: build
+
+# The one build pipeline, used by ci.yml (every change) and release.yml (tags): tests with the
+# real PDFium on x64 and ARM64 Windows, the portable zips, and one installer for both, which is
+# installed, run and uninstalled on both before anything can be published.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag; must be v<version in Cargo.toml>. Empty for test builds.
+        type: string
+        default: ""
+    outputs:
+      version:
+        value: ${{ jobs.build.outputs.version }}
+
+permissions:
+  contents: read
+
+env:
+  # build.rs fails instead of producing an exe without icon, version info and manifest.
+  ZPDF_REQUIRE_RESOURCES: "1"
+  # tests/engine.rs fails instead of skipping when pdfium.dll is missing.
+  ZPDF_REQUIRE_PDFIUM: "1"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, target: x86_64-pc-windows-msvc, runner: windows-latest }
+          - { arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm }
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - name: Version (Cargo.lock matches Cargo.toml, and the tag if there is one)
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          $v = ./scripts/check-versions.ps1 -Tag $env:TAG
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: PDFium (pinned, SHA-256 verified)
+        run: ./scripts/get-pdfium.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Resources embedded
+        run: |
+          $got = (Get-Item 'target/${{ matrix.target }}/release/zpdf.exe').VersionInfo.ProductVersion
+          if ($got -ne '${{ steps.version.outputs.version }}') { throw "zpdf.exe ProductVersion is '$got', expected '${{ steps.version.outputs.version }}'" }
+
+      - name: Portable zip
+        run: |
+          $stage = 'stage/zPDF-${{ matrix.arch }}'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target/${{ matrix.target }}/release/zpdf.exe' "$stage/zPDF.exe"
+          Copy-Item pdfium.dll, README.md, LICENSE $stage
+          Copy-Item -Recurse licenses $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath 'zPDF-${{ matrix.arch }}.zip'
+
+      - name: Window
+        run: ./scripts/test-window.ps1 -Exe stage/zPDF-${{ matrix.arch }}/zPDF.exe -Shots shots
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-${{ matrix.arch }}
+          if-no-files-found: ignore
+          path: shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zPDF-${{ matrix.arch }}
+          if-no-files-found: error
+          path: zPDF-${{ matrix.arch }}.zip
+
+  installer:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zPDF-*
+          merge-multiple: true
+
+      - name: Installer (Inno Setup)
+        run: |
+          foreach ($arch in 'x64', 'arm64') { Expand-Archive "zPDF-$arch.zip" "stage/zPDF-$arch" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Null
+          }
+          & $iscc '/DMyAppVersion=${{ needs.build.outputs.version }}' installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+
+      - name: winget manifest
+        run: ./scripts/winget-manifest.ps1 -Setup zPDF-Setup.exe -Version ${{ needs.build.outputs.version }} -Out winget
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zPDF-installer
+          if-no-files-found: error
+          path: zPDF-Setup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifest
+          if-no-files-found: error
+          path: winget
+
+  install-test:
+    needs: [build, installer]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: zPDF-installer
+
+      - name: Install, run, uninstall
+        run: ./scripts/test-installer.ps1 -Setup zPDF-Setup.exe -Version ${{ needs.build.outputs.version }}

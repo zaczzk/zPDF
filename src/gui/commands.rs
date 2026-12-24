@@ -27,65 +27,166 @@ pub enum Cmd {
     GoToPage,
     RotateCw,
     RotateCcw,
+    MovePageUp,
+    MovePageDown,
+    InsertBlankBefore,
+    InsertBlankAfter,
+    InsertPdf,
+    ExtractPages,
     DeletePage,
+    Close,
+    More,
+    Shortcuts,
+    DefaultApp,
+    About,
 }
 
 impl Cmd {
-    pub fn enabled(self, app: &App) -> bool {
-        let has_doc = app.doc.is_some();
+    /// Whether the command can run now, for commands that act on `page`.
+    pub fn enabled_on(self, app: &App, page: usize) -> bool {
         match self {
-            Cmd::Open => true,
+            Cmd::Open | Cmd::More | Cmd::Shortcuts | Cmd::DefaultApp | Cmd::About => true,
             Cmd::Save => app.doc.as_ref().is_some_and(|d| d.is_dirty() || d.path.is_none()),
             Cmd::Undo => app.doc.as_ref().is_some_and(|d| d.history.can_undo()),
             Cmd::Redo => app.doc.as_ref().is_some_and(|d| d.history.can_redo()),
             Cmd::Copy => !app.selection.is_empty(),
             Cmd::DeletePage => app.page_count() > 1,
-            _ => has_doc,
+            Cmd::MovePageUp => page > 0 && page < app.page_count(),
+            Cmd::MovePageDown => page + 1 < app.page_count(),
+            _ => app.doc.is_some(),
+        }
+    }
+
+    pub fn enabled(self, app: &App) -> bool {
+        self.enabled_on(app, app.current_page())
+    }
+
+    /// Shown as switched on (toolbar highlight, menu tick).
+    pub fn active(self, app: &App) -> bool {
+        match self {
+            Cmd::Tool(t) => app.tool == t,
+            Cmd::Search => app.search.open,
+            Cmd::ToggleSidebar => app.sidebar_visible,
+            Cmd::FitWidth => app.fit == Fit::Width,
+            Cmd::FitPage => app.fit == Fit::Page,
+            _ => false,
+        }
+    }
+
+    /// Name in menus and tooltips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Cmd::Open => "Open…",
+            Cmd::Save => "Save",
+            Cmd::SaveAs => "Save as…",
+            Cmd::Print => "Print…",
+            Cmd::Undo => "Undo",
+            Cmd::Redo => "Redo",
+            Cmd::Tool(Tool::Pan) => "Hand and forms",
+            Cmd::Tool(Tool::Select) => "Select text",
+            Cmd::Tool(Tool::Edit) => "Edit text",
+            Cmd::Tool(Tool::Highlight) => "Highlight",
+            Cmd::Tool(Tool::StampCheck) => "Checkmark stamp",
+            Cmd::Tool(Tool::StampCross) => "Cross stamp",
+            Cmd::Tool(Tool::Redact) => "Redact",
+            Cmd::InsertImage => "Insert image…",
+            Cmd::PasteImage => "Paste image",
+            Cmd::Copy => "Copy",
+            Cmd::ZoomIn => "Zoom in",
+            Cmd::ZoomOut => "Zoom out",
+            Cmd::ZoomMenu => "Zoom presets",
+            Cmd::ActualSize => "Actual size",
+            Cmd::FitWidth => "Fit width",
+            Cmd::FitPage => "Fit page",
+            Cmd::Search => "Find",
+            Cmd::ToggleSidebar => "Page thumbnails",
+            Cmd::GoToPage => "Go to page",
+            Cmd::RotateCw => "Rotate clockwise",
+            Cmd::RotateCcw => "Rotate counter-clockwise",
+            Cmd::MovePageUp => "Move page up",
+            Cmd::MovePageDown => "Move page down",
+            Cmd::InsertBlankBefore => "Insert blank page before",
+            Cmd::InsertBlankAfter => "Insert blank page after",
+            Cmd::InsertPdf => "Insert pages from another PDF…",
+            Cmd::ExtractPages => "Save some pages as a new PDF…",
+            Cmd::DeletePage => "Delete page…",
+            Cmd::Close => "Close document",
+            Cmd::More => "Menu",
+            Cmd::Shortcuts => "Keyboard shortcuts",
+            Cmd::DefaultApp => "Make zPDF the default PDF app…",
+            Cmd::About => "About zPDF",
+        }
+    }
+
+    pub fn keys(self) -> &'static str {
+        match self {
+            Cmd::Open => "Ctrl+O",
+            Cmd::Save => "Ctrl+S",
+            Cmd::SaveAs => "Ctrl+Shift+S",
+            Cmd::Print => "Ctrl+P",
+            Cmd::Undo => "Ctrl+Z",
+            Cmd::Redo => "Ctrl+Y",
+            Cmd::Tool(Tool::Pan) => "H",
+            Cmd::Tool(Tool::Select) => "S",
+            Cmd::Tool(Tool::Edit) => "T",
+            Cmd::Tool(Tool::Highlight) => "M",
+            Cmd::Tool(Tool::StampCheck) => "V",
+            Cmd::Tool(Tool::StampCross) => "X",
+            Cmd::PasteImage => "Ctrl+V",
+            Cmd::Copy => "Ctrl+C",
+            Cmd::ZoomIn => "Ctrl +",
+            Cmd::ZoomOut => "Ctrl −",
+            Cmd::ActualSize => "Ctrl+0",
+            Cmd::FitWidth => "Ctrl+1",
+            Cmd::FitPage => "Ctrl+2",
+            Cmd::Search => "Ctrl+F",
+            Cmd::ToggleSidebar => "F9",
+            Cmd::GoToPage => "Ctrl+G",
+            Cmd::RotateCw => "R",
+            Cmd::RotateCcw => "Shift+R",
+            Cmd::MovePageUp => "Ctrl+Shift+↑",
+            Cmd::MovePageDown => "Ctrl+Shift+↓",
+            Cmd::DeletePage => "Del",
+            Cmd::Close => "Ctrl+W",
+            Cmd::More => "F10",
+            Cmd::Shortcuts => "F1",
+            _ => "",
         }
     }
 
     /// Tooltip text: name plus shortcut.
-    pub fn tip(self) -> &'static str {
-        match self {
-            Cmd::Open => "Open  (Ctrl+O)",
-            Cmd::Save => "Save  (Ctrl+S)",
-            Cmd::SaveAs => "Save as  (Ctrl+Shift+S)",
-            Cmd::Print => "Print  (Ctrl+P)",
-            Cmd::Undo => "Undo  (Ctrl+Z)",
-            Cmd::Redo => "Redo  (Ctrl+Y)",
-            Cmd::Tool(Tool::Pan) => "Hand tool  (H)",
-            Cmd::Tool(Tool::Select) => "Select text  (S)",
-            Cmd::Tool(Tool::Edit) => "Edit text  (T)",
-            Cmd::Tool(Tool::Highlight) => "Highlight  (M)",
-            Cmd::Tool(Tool::StampCheck) => "Checkmark stamp  (V)",
-            Cmd::Tool(Tool::StampCross) => "Cross stamp  (X)",
-            Cmd::Tool(Tool::Redact) => "Redact  (right-click for mode)",
-            Cmd::InsertImage => "Insert image  (Ctrl+V pastes)",
-            Cmd::ZoomIn => "Zoom in  (Ctrl +)",
-            Cmd::ZoomOut => "Zoom out  (Ctrl −)",
-            Cmd::ZoomMenu => "Zoom presets",
-            Cmd::FitWidth => "Fit width  (Ctrl+1)",
-            Cmd::FitPage => "Fit page  (Ctrl+2)",
-            Cmd::Search => "Find  (Ctrl+F)",
-            Cmd::ToggleSidebar => "Page thumbnails  (F9)",
-            Cmd::GoToPage => "Go to page  (Ctrl+G)",
-            _ => "",
+    pub fn tip(self) -> String {
+        if self == Cmd::Tool(Tool::Redact) {
+            return "Redact  (right-click for mode)".into();
         }
+        let label = self.label().trim_end_matches('…');
+        if self.keys().is_empty() { label.to_string() } else { format!("{label}  ({})", self.keys()) }
     }
 }
 
 pub fn run(app: &mut App, cmd: Cmd) {
-    if !cmd.enabled(app) {
+    let page = app.current_page();
+    run_on(app, cmd, page);
+}
+
+/// Runs a command; the page commands act on `page`.
+pub fn run_on(app: &mut App, cmd: Cmd, page: usize) {
+    // The prompt card is modal, however the command was reached.
+    if app.prompt.is_some() || !cmd.enabled_on(app, page) {
         return;
     }
-    if !matches!(cmd, Cmd::Copy | Cmd::Tool(_) | Cmd::Search) {
+    app.help = false;
+    if !matches!(cmd, Cmd::Copy | Cmd::Tool(_)) {
         doc_ops::commit_editor(app);
     }
-    let page = app.current_page();
     match cmd {
         Cmd::Open => doc_ops::prompt_open(app),
-        Cmd::Save => doc_ops::save(app, false),
-        Cmd::SaveAs => doc_ops::save(app, true),
+        Cmd::Save => {
+            doc_ops::save(app, false);
+        }
+        Cmd::SaveAs => {
+            doc_ops::save(app, true);
+        }
         Cmd::Print => super::print::print(app),
         Cmd::Undo => doc_ops::undo(app),
         Cmd::Redo => doc_ops::redo(app),
@@ -93,13 +194,7 @@ pub fn run(app: &mut App, cmd: Cmd) {
             // Clicking the active tool again returns to the hand tool.
             app.tool = if app.tool == t && t != Tool::Pan { Tool::Pan } else { t };
             doc_ops::commit_editor(app);
-            if let Some(d) = &mut app.doc {
-                if d.form_focus.take().is_some() {
-                    if let Some(f) = &d.form {
-                        f.kill_focus();
-                    }
-                }
-            }
+            app.blur_form();
             app.invalidate();
         }
         Cmd::InsertImage => doc_ops::prompt_insert_image(app),
@@ -123,8 +218,46 @@ pub fn run(app: &mut App, cmd: Cmd) {
         Cmd::GoToPage => super::input::begin_goto(app),
         Cmd::RotateCw => doc_ops::rotate(app, page, 1),
         Cmd::RotateCcw => doc_ops::rotate(app, page, 3),
+        Cmd::MovePageUp => doc_ops::move_page(app, page, page - 1),
+        Cmd::MovePageDown => doc_ops::move_page(app, page, page + 1),
+        Cmd::InsertBlankBefore => doc_ops::insert_blank(app, page),
+        Cmd::InsertBlankAfter => doc_ops::insert_blank(app, page + 1),
+        Cmd::InsertPdf => doc_ops::prompt_insert_pdf(app, page + 1),
+        Cmd::ExtractPages => doc_ops::prompt_extract(app),
         Cmd::DeletePage => doc_ops::delete_page(app, page),
+        Cmd::Close => doc_ops::close(app),
+        Cmd::More => super::menu::show_more(app),
+        Cmd::Shortcuts => {
+            app.help = true;
+            app.invalidate();
+        }
+        Cmd::DefaultApp => {
+            make_default(app);
+        }
+        Cmd::About => {
+            let text = format!(
+                "zPDF {}\n\nA fast, private PDF viewer and editor. Your documents never leave this computer.\n\nFree software under the MIT licence.\nPages are drawn by PDFium, © The PDFium Authors (see the licenses folder next to zpdf.exe).\n\nhttps://github.com/zaczzk/zPDF",
+                env!("CARGO_PKG_VERSION")
+            );
+            message_box(app.hwnd, "About zPDF", &text, MB_ICONINFORMATION);
+        }
     }
+}
+
+/// Registers zPDF as a PDF app and opens the Windows page where the user confirms it (Windows
+/// lets no program make itself the default).
+pub fn make_default(app: &mut App) {
+    if crate::default_app::is_default_pdf_viewer() {
+        app.toast("zPDF is already your default PDF app", ToastKind::Success);
+    } else if let Err(e) = crate::default_app::register_in_place() {
+        app.toast(format!("Couldn't register zPDF: {e}"), ToastKind::Error);
+        return;
+    } else {
+        crate::default_app::open_default_apps_settings();
+    }
+    let _ = crate::default_app::set_never_ask(true);
+    app.banner = None;
+    app.invalidate();
 }
 
 fn zoom_menu(app: &mut App) {
@@ -172,6 +305,9 @@ pub fn shortcut(app: &mut App, vk: i32) -> bool {
             0x43 => Cmd::Copy,
             0x56 => Cmd::PasteImage,
             0x42 => Cmd::ToggleSidebar,
+            0x57 => Cmd::Close,
+            VK_UP if shift => Cmd::MovePageUp,
+            VK_DOWN if shift => Cmd::MovePageDown,
             VK_OEM_PLUS | VK_ADD => Cmd::ZoomIn,
             VK_OEM_MINUS | VK_SUBTRACT => Cmd::ZoomOut,
             0x30 | 0x60 => Cmd::ActualSize,
@@ -198,6 +334,7 @@ pub fn shortcut(app: &mut App, vk: i32) -> bool {
             0x52 if shift => Cmd::RotateCcw,
             0x52 => Cmd::RotateCw,
             VK_DELETE => Cmd::DeletePage,
+            VK_F1 => Cmd::Shortcuts,
             VK_F9 => Cmd::ToggleSidebar,
             VK_F3 => {
                 if shift { super::search::prev(app) } else { super::search::next(app) }

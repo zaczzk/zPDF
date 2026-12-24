@@ -12,11 +12,15 @@ pub struct Button {
     pub label: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
 enum Item {
     Btn(Cmd, char, Option<&'static str>, u8),
     Gap,
     Zoom,
 }
+
+/// Every command is in here too, so it stays at any width, with or without a document.
+const MORE: Item = Item::Btn(Cmd::More, icon::MORE, None, 0);
 
 /// Lower `priority` numbers survive narrower windows.
 fn items() -> Vec<Item> {
@@ -57,6 +61,7 @@ fn view_items() -> Vec<Item> {
         Gap,
         Btn(Cmd::Search, icon::SEARCH, None, 0),
         Btn(Cmd::ToggleSidebar, icon::SIDEBAR, None, 3),
+        MORE,
     ]
 }
 
@@ -72,7 +77,8 @@ impl App {
         let gap = s(10);
         let has_doc = self.doc.is_some();
 
-        // Decide how much fits: level 0 = everything, 1 = no labels, 2..4 = drop low-priority buttons.
+        // Decide how much fits: level 0 = everything, 1 = no labels, 2..4 = drop low-priority
+        // buttons, 5 = also drop the zoom box and the name next to the icon.
         fn keep_at(level: u8, p: u8) -> bool {
             match level {
                 0 | 1 => true,
@@ -82,7 +88,8 @@ impl App {
             }
         }
         let measure = |level: u8, cv: &mut Canvas| -> i32 {
-            let mut w = s(112) + s(130); // brand + page box
+            let mut w = if level < 5 { s(112) } else { s(48) }; // brand
+            w += s(108) + gap * 3 + s(10); // page box and margins
             for set in [items(), tool_items(), view_items()] {
                 for it in set {
                     w += match it {
@@ -92,14 +99,15 @@ impl App {
                         },
                         Item::Btn(..) => 0,
                         Item::Gap => gap,
-                        Item::Zoom => s(58),
+                        Item::Zoom if level < 5 => s(58),
+                        Item::Zoom => 0,
                     };
                 }
             }
             w
         };
         let mut level = 0u8;
-        while level < 4 && measure(level, cv) > self.width {
+        while level < 5 && measure(level, cv) > self.width {
             level += 1;
         }
         let keep = |p: u8| keep_at(level, p);
@@ -113,6 +121,7 @@ impl App {
             }
             Item::Btn(..) => {}
             Item::Gap => *x += gap,
+            Item::Zoom if level >= 5 => {}
             Item::Zoom => {
                 btns.push(Button { cmd: Cmd::ZoomMenu, rect: RECT::xywh(*x, top, s(56), bh), glyph: ' ', label: None });
                 *x += s(58);
@@ -120,12 +129,15 @@ impl App {
         };
 
         // Left: brand + file + history.
-        let mut x = s(112);
+        self.show_brand = level < 5;
+        let mut x = if self.show_brand { s(112) } else { s(48) };
         for it in items() {
             push(&mut self.buttons, &mut x, &it, cv);
         }
         if !has_doc {
             self.page_box = RECT::default();
+            let mut x = self.width - s(10) - icon_w;
+            push(&mut self.buttons, &mut x, &MORE, cv);
             return;
         }
         // Right: view controls, laid out from the right edge.
@@ -175,8 +187,10 @@ impl App {
         } else {
             unsafe { DrawIconEx(cv.hdc, cv.s(14), (self.toolbar_h - isz) / 2, self.icon, isz, isz, 0, std::ptr::null_mut(), 3) };
         }
-        cv.text(RECT::new(cv.s(42), 0, cv.s(100), self.toolbar_h), "zPDF", Font::Brand, t.text, DT_LEFT);
-        cv.fill(RECT::new(cv.s(102), cv.s(14), cv.s(103), self.toolbar_h - cv.s(14)), t.border);
+        if self.show_brand {
+            cv.text(RECT::new(cv.s(42), 0, cv.s(100), self.toolbar_h), "zPDF", Font::Brand, t.text, DT_LEFT);
+            cv.fill(RECT::new(cv.s(102), cv.s(14), cv.s(103), self.toolbar_h - cv.s(14)), t.border);
+        }
 
         let n = self.buttons.len();
         for i in 0..n {
@@ -185,14 +199,7 @@ impl App {
                 (b.cmd, b.rect, b.glyph, b.label)
             };
             let enabled = cmd.enabled(self);
-            let active = match cmd {
-                Cmd::Tool(tl) => self.tool == tl,
-                Cmd::Search => self.search.open,
-                Cmd::ToggleSidebar => self.sidebar_visible,
-                Cmd::FitWidth => self.fit == Fit::Width,
-                Cmd::FitPage => self.fit == Fit::Page,
-                _ => false,
-            };
+            let active = cmd.active(self);
             let hot = self.hot == Some(Hot::Button(i)) && enabled;
             let radius = cv.s(5);
             if active {

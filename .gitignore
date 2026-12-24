@@ -21,3 +21,4 @@ sample.pdf
 *.tgz
 # local review decisions, never shipped
 adversarial_review.json
+/licenses/

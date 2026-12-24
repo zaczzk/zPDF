@@ -60,6 +60,9 @@ pub mod icon {
     pub const PRINT: char = '\u{E749}';
     pub const SIDEBAR: char = '\u{E8A0}';
     pub const DOCUMENT: char = '\u{E8A5}';
+    pub const MORE: char = '\u{E712}';
+    pub const PAGES: char = '\u{E8C8}';
+    pub const LOCK: char = '\u{E72E}';
 }
 
 pub struct Gfx {
@@ -298,6 +301,9 @@ impl<'a> Canvas<'a> {
 
     /// Single-line text in `r`; `align` is DT_LEFT / DT_CENTER / DT_RIGHT. Ellipsizes when too long.
     pub fn text(&mut self, r: RECT, s: &str, font: Font, color: COLORREF, align: u32) {
+        if s.is_empty() {
+            return; // an empty Vec has no valid pointer to hand to GDI
+        }
         let w: Vec<u16> = s.encode_utf16().collect();
         let f = self.g.font(font);
         unsafe {
@@ -310,6 +316,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn measure(&mut self, s: &str, font: Font) -> i32 {
+        if s.is_empty() {
+            return 0;
+        }
         let w: Vec<u16> = s.encode_utf16().collect();
         let f = self.g.font(font);
         let mut sz = SIZE::default();

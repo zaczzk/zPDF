@@ -9,7 +9,6 @@ use super::search;
 use super::win32::*;
 use crate::pdfium::RectF;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::ptr;
 
 const FORM_SHIFT: i32 = 1;
@@ -53,7 +52,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             app.apply_metrics();
             app.cache.clear();
             app.relayout();
-            let pw = app.password.as_ref().map_or(ptr::null_mut(), |p| p.edit);
+            let pw = app.prompt.as_ref().map_or(ptr::null_mut(), |p| p.edit);
             for h in [app.search.edit, app.goto_edit, pw] {
                 if !h.is_null() {
                     SendMessageW(h, WM_SETFONT, app.gfx.font(super::gfx::Font::Body) as WPARAM, 1);
@@ -64,9 +63,9 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             0
         }
         WM_ACTIVATE | WM_SETFOCUS => {
-            // Returning to the window: keep typing in the password box while it is open.
+            // Returning to the window: keep typing in the prompt while it is open.
             let r = DefWindowProcW(hwnd, msg, wparam, lparam);
-            if let Some(p) = &app.password {
+            if let Some(p) = &app.prompt {
                 if msg == WM_SETFOCUS || (wparam & 0xFFFF) != 0 {
                     SetFocus(p.edit);
                 }
@@ -79,11 +78,29 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_CLOSE => {
             if doc_ops::confirm_discard(app) {
-                doc_ops::remember_position(app);
-                let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                    super::settings::save_window_placement(&wp);
-                }
+                doc_ops::cancel_prompt(app); // first: it may hand back a recovery copy
+                app.recovery.clear();
+                remember_window(app);
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            // Sign-out, restart or an update of zPDF itself. Windows allows a few seconds and no
+            // questions, so unsaved work goes into the recovery copy.
+            if doc_ops::prepare_for_shutdown(app) {
+                return 1;
+            }
+            ShutdownBlockReasonCreate(hwnd, wide("This document has unsaved changes.").as_ptr());
+            0
+        }
+        WM_ENDSESSION => {
+            if wparam == 0 {
+                ShutdownBlockReasonDestroy(hwnd);
+                doc_ops::restart_with(app.doc.as_ref().and_then(|d| d.path.clone()).as_deref());
+            } else {
+                // The recovery copy stays, to be offered at the next start.
+                remember_window(app);
                 DestroyWindow(hwnd);
             }
             0
@@ -114,6 +131,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     }
                 }
                 TIMER_SEARCH => search::step(app),
+                TIMER_RECOVERY => doc_ops::recovery_tick(app),
+                TIMER_DRAG => scroll_thumbs_while_dragging(app),
                 TIMER_TOOLTIP => {
                     app.kill_timer(TIMER_TOOLTIP);
                     if app.drag_is_none() {
@@ -147,6 +166,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let id = wparam & 0xFFFF;
             let code = ((wparam >> 16) & 0xFFFF) as u16;
             match (id, code) {
+                (ID_EDITOR, EN_CHANGE) => doc_ops::fit_editor(app),
                 (ID_EDITOR, EN_KILLFOCUS) => doc_ops::commit_editor(app),
                 (ID_SEARCH, EN_CHANGE) => search::query_changed(app),
                 (ID_GOTO, EN_KILLFOCUS) => end_goto(app, true),
@@ -198,7 +218,24 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             0
         }
-        WM_SYSKEYDOWN if wparam as i32 == VK_LEFT && nav::go_back(app) => 0,
+        // Alt or F10 on its own, and Alt+letter: the menu. (Alt+Space stays the window menu.)
+        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_KEYMENU && lparam != VK_SPACE as LPARAM => {
+            commands::run(app, Cmd::More);
+            0
+        }
+        // The Menu key or Shift+F10.
+        WM_CONTEXTMENU if wparam as HWND == hwnd => {
+            if app.doc.is_some() && app.prompt.is_none() {
+                let (x, y) = app.view_rect().center();
+                super::menu::show_page_menu(app, app.current_page(), x, y);
+            }
+            0
+        }
+        WM_SYSKEYDOWN if wparam as i32 == VK_LEFT => {
+            nav::go_back(app);
+            // Windows has to see the key, or letting go of Alt would open the menu.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if msg == WM_KEYDOWN && on_key_down(app, wparam as i32) {
                 return 0;
@@ -213,7 +250,9 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_CHAR => {
             if let Some(page) = app.doc.as_ref().and_then(|d| d.form_focus) {
-                if wparam >= 0x20 || wparam == 0x08 {
+                // Enter starts a new line in fields that allow it; other control characters are
+                // shortcuts, handled in `form_key`.
+                if (wparam >= 0x20 && wparam != 0x7F) || wparam == 0x08 || wparam == 0x0D {
                     if with_form_page(app, page, |f, p| f.on_char(p, wparam as i32, form_mods())) {
                         form_edited(app, page);
                     }
@@ -222,6 +261,14 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn remember_window(app: &App) {
+    doc_ops::remember_position(app);
+    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    if unsafe { GetWindowPlacement(app.hwnd, &mut wp) } != 0 {
+        super::settings::save_window_placement(&wp);
     }
 }
 
@@ -244,21 +291,51 @@ fn with_form_page(app: &mut App, page: usize, f: impl FnOnce(&crate::pdfium::Pdf
 /// Form input changes the page appearance but keeps the page handle (and field focus) alive.
 fn form_edited(app: &mut App, page: usize) {
     if let Some(d) = &mut app.doc {
-        d.form_dirty = true;
+        d.sync_form();
+        d.form_changed();
     }
     app.cache.invalidate_page(page);
     app.update_title();
     app.invalidate();
 }
 
-fn kill_form_focus(app: &mut App) {
-    if let Some(doc) = &mut app.doc {
-        if doc.form_focus.take().is_some() {
-            if let Some(f) = &doc.form {
-                f.kill_focus();
-            }
-            app.invalidate();
+/// Keys for the focused form field. PDFium knows the caret keys; editing shortcuts are ours.
+fn form_key(app: &mut App, page: usize, vk: i32) {
+    let changed = match vk {
+        0x41 if key_down(VK_CONTROL) => {
+            with_form_page(app, page, |f, p| f.select_all(p));
+            false
         }
+        0x43 | 0x58 if key_down(VK_CONTROL) => with_form_page(app, page, |f, p| {
+            let text = f.selected_text(p);
+            let copied = crate::wic_decoder::set_clipboard_text(&text);
+            if vk == 0x58 && copied {
+                f.replace_selection(p, "");
+            }
+            vk == 0x58 && copied
+        }),
+        0x56 if key_down(VK_CONTROL) => match crate::wic_decoder::get_clipboard_text() {
+            Some(text) => with_form_page(app, page, |f, p| {
+                let text = text.replace("\r\n", "\r").replace('\n', "\r");
+                f.replace_selection(p, &text);
+                true
+            }),
+            None => false,
+        },
+        0x5A | 0x59 if key_down(VK_CONTROL) => {
+            let redo = vk == 0x59 || key_down(VK_SHIFT);
+            with_form_page(app, page, |f, p| f.undo_typing(p, redo))
+        }
+        _ => {
+            let handled = with_form_page(app, page, |f, p| f.on_key_down(p, vk, form_mods()));
+            // Delete is the only one of these keys that changes text; the caret ones don't.
+            handled && vk == VK_DELETE
+        }
+    };
+    if changed {
+        form_edited(app, page);
+    } else {
+        form_edited_light(app, page);
     }
 }
 
@@ -267,23 +344,35 @@ fn kill_form_focus(app: &mut App) {
 // ---------------------------------------------------------------------------
 
 fn on_key_down(app: &mut App, vk: i32) -> bool {
-    // The password prompt is modal: never act on the (previous) document behind it.
-    if let Some(p) = &app.password {
+    // The prompt is modal: never act on the document behind it.
+    if let Some(p) = &app.prompt {
         unsafe { SetFocus(p.edit) };
+        return true;
+    }
+    if app.help {
+        app.help = false;
+        app.invalidate();
+        if matches!(vk, VK_ESCAPE | VK_RETURN | VK_SPACE | VK_F1) {
+            return true;
+        }
+    }
+    if vk == VK_ESCAPE && matches!(app.drag, Drag::Thumb { .. }) {
+        app.drag = Drag::None;
+        unsafe { ReleaseCapture() };
+        app.kill_timer(TIMER_DRAG);
+        app.invalidate();
         return true;
     }
     let ctrl = key_down(VK_CONTROL);
     // A focused form field gets keys first; plain letters never reach the tool shortcuts.
     if let Some(page) = app.doc.as_ref().and_then(|d| d.form_focus) {
         if vk == VK_ESCAPE {
-            kill_form_focus(app);
+            app.blur_form();
             return true;
         }
         let editing_key = !ctrl || matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x5A | 0x59);
         if editing_key {
-            if with_form_page(app, page, |f, p| f.on_key_down(p, vk, form_mods())) {
-                form_edited(app, page);
-            }
+            form_key(app, page, vk);
             return true;
         }
     }
@@ -313,12 +402,12 @@ fn on_key_down(app: &mut App, vk: i32) -> bool {
 // ---------------------------------------------------------------------------
 
 fn hot_at(app: &App, x: i32, y: i32) -> Option<Hot> {
-    if let Some(p) = &app.password {
+    if let Some(p) = &app.prompt {
         if p.ok.contains(x, y) {
-            return Some(Hot::PasswordOk);
+            return Some(Hot::PromptOk);
         }
         if p.cancel.contains(x, y) {
-            return Some(Hot::PasswordCancel);
+            return Some(Hot::PromptCancel);
         }
     }
     if y < app.toolbar_h {
@@ -389,11 +478,16 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
         end_goto(app, true);
     }
     app.tooltip = None;
+    if app.help {
+        app.help = false;
+        app.invalidate();
+        return;
+    }
     let clicks = click_count(app, x, y);
     match hot_at(app, x, y) {
-        Some(Hot::PasswordOk) => return doc_ops::submit_password(app),
-        Some(Hot::PasswordCancel) => return doc_ops::cancel_password(app),
-        _ if app.password.is_some() => return, // modal: ignore clicks outside the card
+        Some(Hot::PromptOk) => return doc_ops::submit_prompt(app),
+        Some(Hot::PromptCancel) => return doc_ops::cancel_prompt(app),
+        _ if app.prompt.is_some() => return, // modal: ignore clicks outside the card
         Some(Hot::TabPages) => {
             app.sidebar_tab = SidebarTab::Pages;
             app.invalidate();
@@ -418,11 +512,7 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
         }
         Some(Hot::PageBox) => return begin_goto(app),
         Some(Hot::BannerYes) => {
-            let _ = crate::default_app::register_in_place();
-            crate::default_app::open_default_apps_settings();
-            let _ = crate::default_app::set_never_ask(true);
-            app.banner = None;
-            app.invalidate();
+            commands::make_default(app);
             return;
         }
         Some(Hot::BannerNever) => {
@@ -437,7 +527,7 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
         Some(Hot::WelcomeOpen) => return doc_ops::prompt_open(app),
         Some(Hot::Recent(i)) => {
             if let Some(p) = app.recent.get(i).cloned() {
-                doc_ops::open_file(app, &p);
+                doc_ops::open_recent(app, &p);
             }
             return;
         }
@@ -477,6 +567,8 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
     if let Some(i) = app.thumb_at(x, y) {
         doc_ops::commit_editor(app);
         app.go_to_page(i);
+        app.drag = Drag::Thumb { page: i, down: (x, y), y, moved: false };
+        capture(app);
         return;
     }
     if x < app.sidebar_width() || y >= app.height - app.status_h {
@@ -525,7 +617,7 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
                 }
                 app.pending_link = nav::link_at(app, p, px, py);
             }
-            kill_form_focus(app);
+            app.blur_form();
             app.selection.clear();
             app.drag = Drag::Pan { x, y, sx: app.scroll_x, sy: app.scroll_y };
             capture(app);
@@ -571,6 +663,9 @@ fn on_left_down(app: &mut App, x: i32, y: i32) {
 
 /// Repaint after a click on a form field without dropping the page (which would lose focus).
 fn form_edited_light(app: &mut App, page: usize) {
+    if app.doc.as_mut().is_some_and(|d| d.sync_form()) {
+        app.update_title();
+    }
     app.cache.invalidate_page(page);
     app.invalidate();
 }
@@ -624,6 +719,17 @@ fn on_mouse_move(app: &mut App, x: i32, y: i32) {
         Drag::Form { page } => {
             if let Some((px, py)) = app.to_pdf(page, x, y) {
                 with_form_page(app, page, |f, p| f.on_mouse_move(p, form_mods(), px, py));
+            }
+            return;
+        }
+        Drag::Thumb { page, down, moved, .. } => {
+            let moved = moved || (x - down.0).abs().max((y - down.1).abs()) > app.s(5);
+            if moved && app.page_count() > 1 {
+                if !matches!(app.drag, Drag::Thumb { moved: true, .. }) {
+                    app.timer(TIMER_DRAG, 25);
+                }
+                app.drag = Drag::Thumb { page, down, y, moved: true };
+                app.invalidate();
             }
             return;
         }
@@ -712,6 +818,11 @@ fn on_left_up(app: &mut App, x: i32, y: i32) {
                 doc_ops::begin_text_edit(app, down.0, down.1);
             }
         }
+        Drag::Thumb { page, y, moved: true, .. } => {
+            app.kill_timer(TIMER_DRAG);
+            let slot = app.thumb_drop_slot(y);
+            doc_ops::move_page(app, page, slot - (slot > page) as usize);
+        }
         Drag::Form { page } => {
             if let Some((px, py)) = app.to_pdf_clamped(page, x, y) {
                 if with_form_page(app, page, |f, p| f.on_lbutton_up(p, form_mods(), px, py)) {
@@ -724,7 +835,24 @@ fn on_left_up(app: &mut App, x: i32, y: i32) {
     app.invalidate();
 }
 
+/// Keeps the thumbnails moving while a page is held at the top or bottom of the list.
+fn scroll_thumbs_while_dragging(app: &mut App) {
+    let Drag::Thumb { y, moved: true, .. } = app.drag else {
+        app.kill_timer(TIMER_DRAG);
+        return;
+    };
+    let edge = app.s(48);
+    let (top, bottom) = (app.toolbar_h + app.s(36), app.height - app.status_h);
+    let step = if y < top + edge { -app.s(10) } else if y > bottom - edge { app.s(10) } else { return };
+    app.sidebar_scroll += step;
+    app.clamp_scroll();
+    app.invalidate();
+}
+
 fn on_right_up(app: &mut App, x: i32, y: i32) {
+    if app.prompt.is_some() || app.help {
+        return;
+    }
     if let Some(Hot::Button(i)) = hot_at(app, x, y) {
         match app.buttons[i].cmd {
             Cmd::Tool(Tool::Redact) => {
@@ -758,29 +886,11 @@ fn on_right_up(app: &mut App, x: i32, y: i32) {
         }
         return;
     }
-    let single = if app.page_count() <= 1 { MF_GRAYED } else { 0 };
-    let items = [
-        (1, "Rotate clockwise\tR", 0),
-        (2, "Rotate counter-clockwise\tShift+R", 0),
-        (0, "", 0),
-        (3, "Insert blank page before", 0),
-        (4, "Insert blank page after", 0),
-        (0, "", 0),
-        (5, "Delete page…\tDel", single),
-    ];
-    let cmd = popup_menu(app.hwnd, x, y, &items);
-    match cmd {
-        1 => doc_ops::rotate(app, page, 1),
-        2 => doc_ops::rotate(app, page, 3),
-        3 => doc_ops::insert_blank(app, page),
-        4 => doc_ops::insert_blank(app, page + 1),
-        5 => doc_ops::delete_page(app, page),
-        _ => {}
-    }
+    super::menu::show_page_menu(app, page, x, y);
 }
 
 fn on_wheel(app: &mut App, delta: i32, horizontal: bool, ctrl: bool, shift: bool, x: i32, y: i32) {
-    if app.password.is_some() {
+    if app.prompt.is_some() {
         return;
     }
     if app.doc.is_none() {
@@ -850,13 +960,10 @@ fn cursor_for(app: &mut App, x: i32, y: i32) -> usize {
 }
 
 fn on_drop(app: &mut App, hdrop: *mut c_void) {
-    let mut buf = [0u16; 1024];
-    let n = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
-    unsafe { DragFinish(hdrop) };
-    if n == 0 {
-        return;
+    let Some(path) = dropped_path(hdrop) else { return };
+    if app.prompt.is_some() {
+        return; // it is about another document
     }
-    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff");
     if is_image && app.doc.is_some() {

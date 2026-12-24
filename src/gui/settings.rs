@@ -1,6 +1,6 @@
 //! Per-user settings in HKCU\Software\zPDF: recent files and window placement.
 
-use super::win32::{wide, WINDOWPLACEMENT};
+use super::win32::{is_remote, wide, wide_os, SHAddToRecentDocs, WINDOWPLACEMENT};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
@@ -67,7 +67,8 @@ fn entries() -> Vec<(PathBuf, Option<Position>)> {
             let pos = page.zip(zoom).map(|(page, zoom)| Position { page, zoom, fit });
             (path, pos)
         })
-        .filter(|(p, _)| p.is_file())
+        // Checking a file on a network that is offline can hang for many seconds.
+        .filter(|(p, _)| is_remote(p) || p.is_file())
         .take(MAX_RECENT)
         .collect()
 }
@@ -106,6 +107,16 @@ pub fn add_recent(path: &Path) -> Vec<PathBuf> {
     list.retain(|(p, _)| !same(p, path));
     list.insert(0, (path.to_path_buf(), pos));
     list.truncate(MAX_RECENT);
+    write_entries(&list);
+    // Also shows it under Recent in File Explorer and in the taskbar button's menu.
+    const SHARD_PATHW: u32 = 3;
+    unsafe { SHAddToRecentDocs(SHARD_PATHW, wide_os(path.as_os_str()).as_ptr() as *const c_void) };
+    list.into_iter().map(|(p, _)| p).collect()
+}
+
+pub fn remove_recent(path: &Path) -> Vec<PathBuf> {
+    let mut list = entries();
+    list.retain(|(p, _)| !same(p, path));
     write_entries(&list);
     list.into_iter().map(|(p, _)| p).collect()
 }

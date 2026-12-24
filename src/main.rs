@@ -3,12 +3,13 @@
 
 #![windows_subsystem = "windows"]
 
-use zpdf::{default_app, editor, pdfium, wic_decoder};
+use zpdf::{default_app, editor, pdfium, ranges, wic_decoder};
 
 mod gui;
 mod security;
 
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -76,8 +77,11 @@ fn main() {
     // Lock down the DLL search order before anything else can load a library.
     harden_process_dll_search_order();
 
-    let args: Vec<String> = env::args().collect();
-    let has = |names: &[&str]| args.iter().skip(1).any(|a| names.contains(&a.as_str()));
+    // File names can hold characters that aren't valid Unicode, so arguments stay as Windows
+    // gave them. An option only counts in first place: a file name never acts as one.
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let option = args.first().and_then(|a| a.to_str()).unwrap_or_default();
+    let has = |names: &[&str]| names.contains(&option);
 
     if has(&["--self-test", "-t"]) {
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -146,10 +150,21 @@ fn main() {
         }
     };
 
-    let initial_pdf = args.get(1).filter(|a| !a.starts_with('-')).map(PathBuf::from);
+    // The path is remembered (recent files, recovery), so it can't depend on the folder zPDF
+    // happened to be started from.
+    let absolute = |a: &OsString| std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a));
+    let start = match (option, args.first(), args.get(1)) {
+        ("--recover", _, Some(id)) => match id.to_str() {
+            Some(id) if gui::valid_recovery_id(id) => gui::Start::Recover(id.to_string()),
+            _ => gui::Start::Welcome,
+        },
+        ("--open", _, Some(path)) => gui::Start::FileOnly(absolute(path)),
+        (_, Some(path), _) if !option.starts_with('-') => gui::Start::File(absolute(path)),
+        _ => gui::Start::Welcome,
+    };
 
-    if let Err(e) = gui::run(pdfium_lib, initial_pdf) {
-        eprintln!("Application Error: {e}");
+    if let Err(e) = gui::run(pdfium_lib, start) {
+        error_box("zPDF", &format!("zPDF couldn't start:\n\n{e}"));
         std::process::exit(1);
     }
 }

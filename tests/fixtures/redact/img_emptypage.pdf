@@ -1,0 +1,60 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R  >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 7 0 R 9 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject 13 0 R /Font << /F1 5 0 R >> >> /Annots []  >>
+endobj
+4 0 obj
+<<  /Length 70 >>
+stream
+q 200 0 0 30 150 620 cm /Im1 Do Q BT /F1 12 Tf 50 750 Td (hello) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 8 0 R /Resources << /XObject 13 0 R /Font << /F1 5 0 R >> >> >>
+endobj
+8 0 obj
+<<  /Length 36 >>
+stream
+BT /F1 12 Tf 50 750 Td (hello) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject 13 0 R >> >>
+endobj
+12 0 obj
+<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 192 >>
+stream
+IMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMG
+endstream
+endobj
+13 0 obj
+<< /Im1 12 0 R >>
+endobj
+xref
+0 14
+0000000000 65535 f 
+0000000009 00000 n 
+0000000059 00000 n 
+0000000128 00000 n 
+0000000282 00000 n 
+0000000403 00000 n 
+0000000000 65535 f 
+0000000500 00000 n 
+0000000642 00000 n 
+0000000729 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000833 00000 n 
+0000001170 00000 n 
+trailer << /Size 14 /Root 1 0 R >>
+startxref
+1204
+%%EOF

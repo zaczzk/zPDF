@@ -1,0 +1,84 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R  >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources 6 0 R   >>
+endobj
+4 0 obj
+<<  /Length 106 >>
+stream
+q 200 0 0 30 150 620 cm /Im1 Do Q
+q 100 0 0 100 100 100 cm /Sh1 sh Q
+BT /F1 12 Tf 50 750 Td (hello) Tj ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Font << /F1 5 0 R >> /XObject << /Im1 12 0 R /Im2 13 0 R /ImM 17 0 R >> /Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >> /ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G 14 0 R >> >> /G2 << /ca 0.3 >> >> /Pattern << /Pt 22 0 R /Ps << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [100 0 300 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >> >> /ColorSpace << /Sep [/Separation /Spot /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>] >> >>
+endobj
+12 0 obj
+<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8  /Length 192 >>
+stream
+IMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMGSECRETIMG
+endstream
+endobj
+13 0 obj
+<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8  /Length 192 >>
+stream
+plainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplainpixelsplain
+endstream
+endobj
+14 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Group << /S /Transparency /CS /DeviceGray >> /Resources << >> /Length 20 >>
+stream
+1 g 0 0 300 792 re f
+endstream
+endobj
+17 0 obj
+<< /Type /XObject /Subtype /Image /ImageMask true /Width 8 /Height 8 /BitsPerComponent 1 /Length 8 >>
+stream
+ננננ
+endstream
+endobj
+22 0 obj
+<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >> /Length 23 >>
+stream
+1 0 0 rg 0 0 10 10 re f
+endstream
+endobj
+xref
+0 23
+0000000000 65535 f 
+0000000009 00000 n 
+0000000059 00000 n 
+0000000116 00000 n 
+0000000222 00000 n 
+0000000380 00000 n 
+0000000477 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000001188 00000 n 
+0000001526 00000 n 
+0000001864 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000002048 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000002192 00000 n 
+trailer << /Size 23 /Root 1 0 R >>
+startxref
+2378
+%%EOF

@@ -1,19 +1,17 @@
 ; zPDF Inno Setup Script
 ; Zero-dependency native Rust PDF viewer & editor
-; Compiles zPDF-Setup-x64.exe or zPDF-Setup-arm64.exe
+; Compiles zPDF-Setup.exe from stage\zPDF-x64 and stage\zPDF-arm64. One file for every PC: it
+; installs the version that matches the processor, so nobody has to know which one they have.
+; Needs Inno Setup 6.3 or later.
 
-#ifndef Arch
-  #define Arch "x64"
-#endif
-
-; The version comes from Cargo.toml, passed by CI: ISCC /DArch=x64 /DMyAppVersion=1.2.3 installer.iss
+; The version comes from Cargo.toml, passed by CI: ISCC /DMyAppVersion=1.2.3 installer.iss
 #ifndef MyAppVersion
   #error MyAppVersion is not defined. Pass /DMyAppVersion=<version from Cargo.toml> to ISCC.
 #endif
 
 #define MyAppName "zPDF"
 #define MyAppPublisher "zPDF"
-#define MyAppURL "https://github.com/zaczzk/zpdf"
+#define MyAppURL "https://github.com/zaczzk/zPDF"
 #define MyAppExeName "zpdf.exe"
 
 [Setup]
@@ -29,7 +27,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequiredOverridesAllowed=dialog commandline
 PrivilegesRequired=lowest
 OutputDir=.
-OutputBaseFilename=zPDF-Setup-{#Arch}
+OutputBaseFilename=zPDF-Setup
 SetupIconFile=assets\logo.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -43,23 +41,29 @@ UsePreviousPrivileges=yes
 UsePreviousTasks=yes
 UsePreviousLanguage=yes
 CloseApplications=yes
-RestartApplications=no
+; zPDF keeps unsaved work when Setup closes it, and comes back with the same document.
+RestartApplications=yes
 AllowNoIcons=yes
 SetupLogging=yes
 VersionInfoVersion={#MyAppVersion}
-ArchitecturesInstallIn64BitMode=x64 arm64
+; 64-bit Windows only. The oldest supported Windows is 10 version 1809.
+ArchitecturesAllowed=x64os or arm64
+ArchitecturesInstallIn64BitMode=x64os or arm64
+MinVersion=10.0.17763
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "associatepdf"; Description: "Register zPDF as a handler for PDF files (.pdf)"; GroupDescription: "File Associations:"
+Name: "associatepdf"; Description: "Offer zPDF for opening PDF files"; GroupDescription: "PDF files:"
 
 [Files]
-Source: "stage\zPDF-{#Arch}\zPDF.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
-Source: "stage\zPDF-{#Arch}\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "stage\zPDF-{#Arch}\libunwind.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "stage\zPDF-x64\zPDF.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion; Check: not IsArm64
+Source: "stage\zPDF-x64\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+Source: "stage\zPDF-arm64\zPDF.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion; Check: IsArm64
+Source: "stage\zPDF-arm64\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "stage\zPDF-x64\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -94,11 +98,20 @@ Root: HKCU; Subkey: "Software\{#MyAppName}"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; Windows only lets the user choose the default app, so this opens the right page of Settings.
+Filename: "ms-settings:defaultapps?registeredAppUser={#MyAppName}"; Description: "Choose zPDF as the default for PDF files (opens Windows Settings)"; Flags: shellexec nowait postinstall skipifsilent unchecked; Tasks: associatepdf; Check: not IsAdminInstallMode
+Filename: "ms-settings:defaultapps?registeredAppMachine={#MyAppName}"; Description: "Choose zPDF as the default for PDF files (opens Windows Settings)"; Flags: shellexec nowait postinstall skipifsilent unchecked; Tasks: associatepdf; Check: IsAdminInstallMode
 
 [UninstallRun]
 ; Removes per-user registrations the app made itself (in-app "Set default" banner or
 ; `zpdf --register`), e.g. when the associatepdf task was left unchecked. Registry only.
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "zPDFUnregister"
+
+[UninstallDelete]
+; Unsaved work in the Recovery folder, if there is any, is the user's and stays.
+Type: files; Name: "{localappdata}\zPDF\crash.log"
+Type: dirifempty; Name: "{localappdata}\zPDF\Recovery"
+Type: dirifempty; Name: "{localappdata}\zPDF"
 
 
 [Code]
