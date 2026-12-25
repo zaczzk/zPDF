@@ -18,9 +18,35 @@ Read [README.md](README.md) first. This repository is public: never commit priva
 
 - Publishing a release or pushing a `v*` tag.
 - Spending money.
-- Deleting data, models, repos or anything else without a backup. Force-pushing.
+- Deleting anything that "Fewer stops" doesn't cover. Force-pushing.
 - Sending email or messages to people, or writing to customer systems.
-- Passwords, keys, sign-ins, admin prompts, and installs outside the project.
+- Passwords, keys, sign-ins and admin prompts. Installs are covered by "Fewer stops".
 - Anything physical, such as plugging in a device or pressing a button on it.
 
 **How to ask:** one question, on the last line, with a recommended answer. Say what is blocked and what is already finished.
+
+## Fewer stops (owner, 25 December 2026)
+
+This replaces any line here that says to ask before deleting files. Every other limit here still holds. Publishing a release, or pushing a `v*` tag, still needs the owner.
+
+**Delete files that are no longer needed, without asking.** That means all of these are true:
+
+- Nothing uses them: not the code, a running app or another session.
+- They can be brought back from Git or a backup, or built or downloaded again.
+- They aren't personal files, saves, live data or keys.
+
+Say what you deleted in the summary. If you can't tell, leave it and carry on.
+
+**Also without asking**
+
+- **Installs:** add well-known tools the work needs, from their official source.
+- **Server upkeep:** restart a server, or set an app to start by itself, at a quiet time when no other session is using it.
+- **Testing:** test only what you changed while you work. Run the project's full check once, before merging or going live, not on every commit.
+
+**Still ask before**
+
+- Deleting anything that can't be brought back.
+- Spending money, or messaging people.
+- A public release, or a first launch.
+- Changing passwords, keys, server security or how live data is stored.
+- Controlling the house or a real device.
