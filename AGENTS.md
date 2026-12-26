@@ -2,13 +2,22 @@
 
 Read [README.md](README.md) first. This repository is public: never commit private files, names or test documents.
 
+## Merge without asking (owner, 27 December 2026)
+
+This comes before any other line about merging, test data or older versions, here or in the project's notes.
+
+- **Merge your own work.** When a change is tested and its checks pass, merge it and say so in one line. Never ask the owner whether to merge, and never list a merge as waiting for them.
+- **If it can't merge yet,** fix what failed, or say what has to run first, and carry on. Leave pull requests that are marked not to merge, that another session is still working on, or that someone else opened.
+- **Merging isn't going live.** Going live, deleting and everything else that needs the owner stay as they are. A merge that would put something live by itself counts as going live.
+- **No backward compatibility for test data or unreleased versions.** Don't spend work on them, don't hold a release for them, and don't ask about them. zPDF is released, so people's own files and settings must still open.
+
 ## Keep going without waiting (owner, 24 December 2026)
 
 **Do these without asking**
 
 - Commit, push your own branch, open a draft pull request, fix failing tests, and resolve merge conflicts, then run the checks again. If you can't tell which side of a conflict is right, leave that branch with a note and carry on.
 - If a choice is easy to undo, pick the sensible option and say what you picked in the final summary.
-- Merge your pull request when the checks pass, unless the merge itself changes something live.
+- Merge your pull request as soon as the checks pass, as "Merge without asking" says.
 - If a GitHub check fails with no steps run, GitHub never started it. Run `cargo test --release` and `zpdf.exe --self-test` instead and go by the result. If steps did run, the failure is real: fix it. If the checks can't run where you are, leave the pull request open, say so, and carry on.
 - After two failed fixes, try a different approach. If that fails too, park it with a note and start the next task.
 - If you need the owner for one part, finish everything else first.
