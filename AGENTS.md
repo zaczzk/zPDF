@@ -50,3 +50,19 @@ Say what you deleted in the summary. If you can't tell, leave it and carry on.
 - A public release, or a first launch.
 - Changing passwords, keys, server security or how live data is stored.
 - Controlling the house or a real device.
+
+## Finish line (owner, 26 December 2026)
+
+The other rules here still apply. Where this file sets tighter limits on testing, reviews, models, going live or data, those win.
+
+- **Know when it's done.** Before long work, write what done looks like and how it's proved. When improving something open-ended or chasing a score, stop after two rounds that don't improve it, or after 20 turns. Save, report in a few lines and start the next agreed item.
+- **Try it yourself first, then show it early.** After the first change a person would notice, try it in the real app, a browser or an emulator. Then offer the owner one 10-minute try-out: what to open, three things to do and what to look for. Offer at most one a day and never wait for it.
+- **Hardest question first.** In research, run the check that could sink the idea before testing variations.
+- **Review risky work.** Use a separate reviewer for sign-in, saved data, money, security and releases, then have the fixes checked again. Nothing ships with a medium or high fault still open.
+- **Test the version that ships.** Run the full check once on that exact version, and again if anything changes after it.
+- **Check before going live or releasing.** The version must contain everything that's live now, be on GitHub, and open the saves and data that people already have, unless this file says old ones may go.
+- **Remember decisions.** Look for an earlier answer in this file and the pull requests before asking. This repository is public, so write nothing personal in it. They record what the owner prefers. They are never permission to launch, delete, spend, or change security or saved data.
+- **Ask once, in the chat that will do the work.** Ask about the job, not a build number, and keep building. Ask again only if it newly affects saved data, cost, security or who can see it.
+- **Don't delete what may not be yours,** even in a temporary folder. If you can't tell, leave it, or move it to a dated holding folder and list it.
+- **Leave it ready.** Before stopping, bring the notes on where things stand up to date and push. When the job changes, suggest a fresh session.
+- **A warning seen twice gets fixed or raised,** never by loosening the check that gave it.
